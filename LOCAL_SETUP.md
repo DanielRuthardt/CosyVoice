@@ -26,6 +26,23 @@ bringing usage to ~2.8–3.4GB of 4GB. Without it you get CUDA OOM during synthe
 Recommended allocator setting (reduces fragmentation):
 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`
 
+### TTS daemon (keep-warm server) — recommended
+
+The model takes ~1 minute to load per `speak.py` invocation. The daemon keeps it
+loaded in memory and serves synthesis over HTTP on 127.0.0.1:50777; `speak.py`
+detects it automatically and skips the load entirely:
+
+```sh
+./tts_daemon.sh start     # loads model once (~1 min), then stays ready
+./tts_daemon.sh status    # health check
+./tts_daemon.sh logs      # follow daemon log (.daemon/tts_daemon.log)
+./tts_daemon.sh stop|restart
+```
+
+With the daemon running, every `speak.py` call goes straight to synthesis
+(~30s for a sentence on the P600 instead of ~90s+). Only one model instance
+should run at a time (daemon OR webui) — 4GB VRAM fits exactly one.
+
 ### Speech helper (`speak.py`) — recommended for everyday use
 
 Simple CLI that synthesizes text and plays it back (uses `pw-play`/`aplay`):

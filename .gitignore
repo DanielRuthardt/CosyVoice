@@ -55,3 +55,6 @@ pretrained_models/*
 
 # TTS helper output
 output/
+
+# TTS daemon runtime files
+.daemon/
