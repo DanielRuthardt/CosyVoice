@@ -26,6 +26,22 @@ bringing usage to ~2.8–3.4GB of 4GB. Without it you get CUDA OOM during synthe
 Recommended allocator setting (reduces fragmentation):
 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`
 
+### Speech helper (`speak.py`) — recommended for everyday use
+
+Simple CLI that synthesizes text and plays it back (uses `pw-play`/`aplay`):
+
+```sh
+./speak.py "Hello, how are you?"        # one-shot: generate + play
+./speak.py                              # interactive REPL: type lines, hear them (:q quits)
+echo "long text from a pipe" | ./speak.py -   # stdin mode
+```
+
+Useful flags: `--speed 1.2`, `--no-play`, `--out DIR`, and voice cloning via
+`--prompt my_voice.wav --prompt-text "transcript of that audio"`.
+Default voice is the bundled Chinese-female prompt (`asset/zero_shot_prompt.wav`);
+CosyVoice3 clones any language with it (cross-lingual). WAVs are saved to `output/`.
+Note: model load takes ~1 minute per invocation — in interactive mode you pay it once.
+
 ### Web UI
 
 ```sh
