@@ -72,6 +72,36 @@ Backend note: this stack is CUDA-only for GPU work (PyTorch's Vulkan backend was
 unmaintained and never covered CosyVoice's ops; ONNX Runtime has no official
 Vulkan EP). CPU always works as a fallback.
 
+### Using a different model
+
+The model is just a directory under `pretrained_models/` — downloaded once, reused
+by every tool, several can coexist. Selection points:
+
+| Tool | Flag / env var |
+|---|---|
+| `speak.py` | `--model DIR` |
+| daemon | `TTS_MODEL=DIR ./tts_daemon.sh restart` (fixed at daemon startup) |
+| webui | `--model_dir DIR` |
+
+All official checkpoints are 0.5B or smaller, so any of them fits an 8GB+ card
+without the fp16 weight compression used on the P600:
+
+```sh
+# one-time download (example: CosyVoice2-0.5B)
+.venv/bin/python -c "from modelscope import snapshot_download; \
+    snapshot_download('iic/CosyVoice2-0.5B', local_dir='pretrained_models/CosyVoice2-0.5B')"
+
+./speak.py --model pretrained_models/CosyVoice2-0.5B "text"
+```
+
+Note: CV3 zero-shot needs the `You are a helpful assistant.<|endofprompt|>` prefix
+in the prompt transcript (already in speak.py's default); older models take the
+plain transcript via `--prompt-text`.
+
+Moving to another machine: Ampere and newer NVIDIA cards work with current torch
+builds; Blackwell (RTX 50xx) needs PyTorch cu128+ (rebuild the venv). The fp16
+compression is optional elsewhere — keep it only if VRAM is tight.
+
 ### Web UI
 
 ```sh
