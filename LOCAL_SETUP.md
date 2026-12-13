@@ -56,7 +56,9 @@ echo "long text from a pipe" | ./speak.py -   # stdin mode
 Useful flags: `--speed 1.2`, `--no-play`, `--out DIR`, and voice cloning via
 `--prompt my_voice.wav --prompt-text "transcript of that audio"`.
 Default voice is the bundled Chinese-female prompt (`asset/zero_shot_prompt.wav`);
-CosyVoice3 clones any language with it (cross-lingual). WAVs are saved to `output/`.
+CosyVoice3 clones any language with it (cross-lingual). Only one-shot runs that
+synthesize locally write WAVs to `output/` — interactive and daemon runs play
+audio without saving files.
 Note: model load takes ~1 minute per invocation — in interactive mode you pay it once,
 and the daemon above removes that cost entirely.
 

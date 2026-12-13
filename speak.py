@@ -10,12 +10,16 @@ If the TTS daemon is running (./tts_daemon.sh start), synthesis goes through
 it - no ~1 minute model load per invocation. Otherwise the model is loaded
 locally in this process (slower first call, works standalone).
 
+WAV files are only written by one-shot runs that synthesize locally: the
+interactive REPL and daemon synthesis play audio without saving it (a
+temporary file is used for playback and removed afterwards).
+
 Options:
     --prompt PATH       reference audio for voice cloning (default: asset/zero_shot_prompt.wav)
     --prompt-text TXT   transcript of the reference audio (must match --prompt)
     --speed FLOAT       speaking speed, default 1.0
-    --out DIR           directory for saved WAVs (default: output/)
-    --no-play           save only, don't play
+    --out DIR           directory for saved WAVs (one-shot local runs; default: output/)
+    --no-play           skip playback (local one-shot still saves a WAV)
     --model DIR         model directory (default: pretrained_models/Fun-CosyVoice3-0.5B)
     --device {auto,cpu,cuda}
                         auto: use daemon if running, else GPU when available (default)
@@ -32,6 +36,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -82,6 +87,21 @@ def out_path(args):
         args.out, 'speak_{}.wav'.format(datetime.now().strftime('%Y%m%d_%H%M%S_%f')))
 
 
+def temp_wav_path():
+    """Temporary WAV for playback only - interactive/daemon runs are not saved."""
+    fd, path = tempfile.mkstemp(suffix='.wav', prefix='speak_')
+    os.close(fd)
+    return path
+
+
+def print_generation(t0, saved_path=None):
+    dt = time.time() - t0
+    if saved_path:
+        print(f'  -> {saved_path} ({dt:.1f}s to generate)', flush=True)
+    else:
+        print(f'  (generated in {dt:.1f}s; not saved)', flush=True)
+
+
 # ---------- daemon fast path ----------
 
 def daemon_url():
@@ -95,7 +115,7 @@ def daemon_url():
         return None
 
 
-def daemon_speak(url, text, args):
+def daemon_speak(url, text, args, save):
     payload = {'text': text, 'speed': args.speed}
     if os.path.abspath(args.prompt) != os.path.abspath(DEFAULT_PROMPT):
         payload['prompt_path'] = os.path.abspath(args.prompt)
@@ -106,10 +126,10 @@ def daemon_speak(url, text, args):
     t0 = time.time()
     with urllib.request.urlopen(req, timeout=1800) as resp:
         wav_bytes = resp.read()
-    path = out_path(args)
+    path = out_path(args) if save else temp_wav_path()
     with open(path, 'wb') as f:
         f.write(wav_bytes)
-    print(f'  -> {path} ({time.time() - t0:.1f}s to generate)', flush=True)
+    print_generation(t0, path if save else None)
     return path
 
 
@@ -129,7 +149,7 @@ def load_model(args):
     return model
 
 
-def local_speak(model, text, args):
+def local_speak(model, text, args, save):
     import torch
     import torchaudio
     t0 = time.time()
@@ -140,18 +160,22 @@ def local_speak(model, text, args):
         speech = batch['tts_speech'] if speech is None else torch.cat([speech, batch['tts_speech']], dim=1)
     if speech is None:
         raise RuntimeError('model produced no audio')
-    path = out_path(args)
+    path = out_path(args) if save else temp_wav_path()
     torchaudio.save(path, speech, model.sample_rate)
-    print(f'  -> {path} ({time.time() - t0:.1f}s to generate)', flush=True)
+    print_generation(t0, path if save else None)
     return path
 
 
 # ---------- main ----------
 
-def speak_once(text, args, url, model):
+def speak_once(text, args, url, model, save):
     print(f'Speaking: {text[:80]}{"..." if len(text) > 80 else ""}', flush=True)
-    wav = daemon_speak(url, text, args) if url else local_speak(model, text, args)
-    play(wav, args.no_play)
+    wav = daemon_speak(url, text, args, save) if url else local_speak(model, text, args, save)
+    try:
+        play(wav, args.no_play)
+    finally:
+        if not save:
+            os.remove(wav)  # temporary file existed only for playback
 
 
 def main():
@@ -160,8 +184,11 @@ def main():
     parser.add_argument('--prompt', default=DEFAULT_PROMPT)
     parser.add_argument('--prompt-text', default=DEFAULT_PROMPT_TEXT)
     parser.add_argument('--speed', type=float, default=1.0)
-    parser.add_argument('--out', default='output')
-    parser.add_argument('--no-play', action='store_true')
+    parser.add_argument('--out', default='output',
+                        help='directory for saved WAVs (one-shot local runs only)')
+    parser.add_argument('--no-play', action='store_true',
+                        help='skip playback; daemon/interactive runs refuse this '
+                             '(nothing would be kept), one-shot local still saves a WAV')
     parser.add_argument('--model', default=DEFAULT_MODEL)
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto',
                         help='auto: daemon if running else GPU-when-available; cpu/cuda force local loading')
@@ -172,6 +199,9 @@ def main():
     if not os.path.exists(args.prompt):
         sys.exit(f'prompt audio not found: {args.prompt}')
 
+    stdin_mode = len(sys.argv) > 1 and sys.argv[1] == '-'
+    interactive = not args.text and not stdin_mode
+
     # device selection must happen before torch gets imported anywhere
     if args.device == 'cpu':
         os.environ['CUDA_VISIBLE_DEVICES'] = ''
@@ -181,6 +211,13 @@ def main():
     url = None
     if not args.no_daemon and args.device == 'auto':
         url = daemon_url()
+
+    # audio that would be neither played nor saved is pure waste - refuse early
+    if args.no_play and (url or interactive):
+        sys.exit('--no-play discards all audio in this mode (daemon and interactive '
+                 'runs do not save WAVs); remove --no-play, or use a one-shot local '
+                 'run with --no-daemon to get a saved file.')
+
     model = None
     if url:
         print(f'Using TTS daemon at http://127.0.0.1:{DAEMON_PORT} (fast path).', flush=True)
@@ -193,11 +230,11 @@ def main():
         model = load_model(args)
 
     # one-shot mode: explicit text, or "-" to read stdin
-    if args.text or (len(sys.argv) > 1 and sys.argv[1] == '-'):
-        text = ' '.join(args.text) if args.text else sys.stdin.read().strip()
+    if args.text or stdin_mode:
+        text = sys.stdin.read().strip() if stdin_mode else ' '.join(args.text).strip()
         if not text:
             sys.exit('no input text')
-        speak_once(text, args, url, model)
+        speak_once(text, args, url, model, save=url is None)
         return
 
     # interactive mode
@@ -213,7 +250,7 @@ def main():
         if line in (':q', ':quit', ':exit'):
             break
         try:
-            speak_once(line, args, url, model)
+            speak_once(line, args, url, model, save=False)  # REPL never saves files
         except KeyboardInterrupt:
             print('(interrupted)', file=sys.stderr)
         except Exception as e:  # keep the session alive on a bad sentence
