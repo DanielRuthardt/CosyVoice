@@ -1,0 +1,66 @@
+# Local Setup Notes (Quadro P600, 4GB VRAM)
+
+Setup completed 2026-12-13. Everything below is already done — this file just documents it.
+
+## Environment
+
+- Python 3.10 venv at `.venv/` (created with `uv`, system Python is 3.14 which is too new)
+- PyTorch 2.3.1+cu121 — CUDA works on the Pascal P600 (sm_61)
+- ONNX Runtime: **CPU build** (`onnxruntime==1.18.0`). The GPU build was skipped because it
+  needs system cuDNN 9, which conflicts with torch's bundled cuDNN 8. Provider-selection
+  patches in `cosyvoice/cli/frontend.py` and `cosyvoice/utils/onnx.py` make this safe.
+- Skipped from `requirements.txt`: `deepspeed` (training only), `tensorrt-cu12*`
+  (deployment only, and TRT 10 doesn't support Pascal anyway).
+
+## Model
+
+- `pretrained_models/Fun-CosyVoice3-0.5B/` (~5.1GB) downloaded from HuggingFace
+  (`FunAudioLLM/Fun-CosyVoice3-0.5B-2512`).
+
+## Running (4GB VRAM requires fp16)
+
+Always pass `--fp16` (webui) or `fp16=True` (Python API). This enables AMP autocast
+**and** stores flow/hift weights in half precision (patched in `cosyvoice/cli/model.py`),
+bringing usage to ~2.8–3.4GB of 4GB. Without it you get CUDA OOM during synthesis.
+
+Recommended allocator setting (reduces fragmentation):
+`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`
+
+### Web UI
+
+```sh
+./run_webui.sh                      # serves on http://localhost:50000
+# or manually:
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True .venv/bin/python webui.py \
+    --port 50000 --model_dir pretrained_models/Fun-CosyVoice3-0.5B --fp16
+```
+
+### Python API
+
+```python
+from cosyvoice.cli.cosyvoice import AutoModel
+m = AutoModel(model_dir='pretrained_models/Fun-CosyVoice3-0.5B', fp16=True)
+for i, b in enumerate(m.inference_zero_shot('你好，世界！', 'You are a helpful assistant.<|endofprompt|>希望你以后能够做的比我还好呦。', './asset/zero_shot_prompt.wav')):
+    import torchaudio; torchaudio.save(f'out_{i}.wav', b['tts_speech'], m.sample_rate)
+```
+
+Verified: 10.6s of audio synthesized, RTF ~7.6 on first run (Pascal is slow; expect
+improvement on subsequent runs), peak CUDA usage 2.77GB allocated / 3.4GB process-wide.
+
+## Known caveats
+
+- **wetext text-normalization frontend**: its FST files download from ModelScope, which
+  rate-limited/blocked this machine ("操作过于频繁" / auth errors). Synthesis still works —
+  Fun-CosyVoice3 normalizes numbers/symbols natively in the LLM. The frontend retries on
+  every startup; if you see `no frontend is avaliable` in logs, it will fix itself once
+  ModelScope unblocks (or run from a network that isn't blocked).
+- **VRAM contention**: any other GPU process (e.g. LM Studio / llama-server) must be
+  stopped before loading CosyVoice — weights alone need ~2.6GB.
+- If you ever OOM anyway: also cast the LLM to half (`self.llm.half()` after load in
+  `cosyvoice/cli/model.py`) or offload flow/hift to CPU (slower).
+
+## Git
+
+Local compatibility patches are committed on `main` (commit `3a1c898`). Repo-local git
+identity is set to a placeholder (`Daniel <daniel@localhost>`) — change with:
+`git config user.name/user.email`.
