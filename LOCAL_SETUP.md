@@ -123,6 +123,54 @@ for i, b in enumerate(m.inference_zero_shot('你好，世界！', 'You are a hel
 Verified: 10.6s of audio synthesized, RTF ~7.6 on first run (Pascal is slow; expect
 improvement on subsequent runs), peak CUDA usage 2.77GB allocated / 3.4GB process-wide.
 
+## Rebuilding on another machine (e.g. RTX 50xx / Blackwell)
+
+The `.venv` is **not portable** — cu121 wheels have no sm_120 kernels, so torch
+there would not even see the GPU. Everything else (repo patches, scripts, model
+weights) carries over. On the new machine (needs NVIDIA driver >= 570 for Blackwell):
+
+```sh
+# 1. Copy the repo from the old machine (or git clone if you have a remote).
+#    Exclude the venv and runtime dirs:
+rsync -a --exclude .venv --exclude .daemon --exclude output \
+    <old-machine>:~/Projects/CosyVoice/ ~/Projects/CosyVoice/
+
+cd ~/Projects/CosyVoice
+uv venv --python 3.10 .venv        # or: python3.10 -m venv .venv + pip below
+
+# 2. Dependencies from requirements.txt, minus training/deploy/GPU-ONNX extras
+#    AND the torch pins (installed separately in step 3 — otherwise they would
+#    downgrade to 2.3.1+cu121):
+grep -viE 'deepspeed|tensorrt|onnxruntime-gpu|^--extra-index|^torch==|^torchaudio==' \
+    requirements.txt > /tmp/reqs.txt
+uv pip install -r /tmp/reqs.txt onnxruntime==1.18.0
+
+# 3. PyTorch with Blackwell support (cu128+; do this last so nothing downgrades it):
+uv pip install --upgrade torch torchaudio \
+    --index-url https://download.pytorch.org/whl/cu128
+#    (if resolution complains about missing deps, add: --extra-index-url https://pypi.org/simple)
+
+# 4. Model weights — already copied by the rsync above, or re-download (~5.1GB):
+.venv/bin/python -c "from modelscope import snapshot_download; \
+    snapshot_download('FunAudioLLM/Fun-CosyVoice3-0.5B-2512', \
+                      local_dir='pretrained_models/Fun-CosyVoice3-0.5B')"
+
+# 5. Verify + smoke test:
+.venv/bin/python -c "import torch; print(torch.__version__, torch.cuda.get_device_name(0))"
+./speak.py "Blackwell test"       # first run loads the model (~1 min)
+```
+
+Notes:
+- The inference code already uses `weights_only=True` in every `torch.load`, so no
+  patches are needed for newer PyTorch (>= 2.6 flipped that default). Training
+  scripts (`cosyvoice/bin/`) still use the old style — irrelevant for inference.
+- On 8GB+ cards the fp16 weight compression is optional; `speak.py`/the daemon
+  enable it automatically when CUDA is present, which is fine to keep (less VRAM,
+  same quality in practice).
+- Keep `onnxruntime` CPU-only here too — the GPU build needs system cuDNN 9 and
+  conflicts with torch's bundled cuDNN; the provider-check patches handle this.
+- Everything else (`tts_daemon.sh`, `run_webui.sh`, allocator settings) works unchanged.
+
 ## Known caveats
 
 - **wetext text-normalization frontend**: its FST files download from ModelScope, which
