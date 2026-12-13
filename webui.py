@@ -163,8 +163,11 @@ if __name__ == '__main__':
                         type=str,
                         default='pretrained_models/CosyVoice2-0.5B',
                         help='local path or modelscope repo id')
+    parser.add_argument('--fp16',
+                        action='store_true',
+                        help='enable fp16 autocast and half-precision flow/hift weights (for low VRAM GPUs)')
     args = parser.parse_args()
-    cosyvoice = AutoModel(model_dir=args.model_dir)
+    cosyvoice = AutoModel(model_dir=args.model_dir, fp16=args.fp16)
 
     sft_spk = cosyvoice.list_available_spks()
     if len(sft_spk) == 0:

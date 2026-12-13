@@ -10,9 +10,14 @@ class SpeechTokenExtractor():
         option = onnxruntime.SessionOptions()
         option.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
         option.intra_op_num_threads = 1
+        # only request CUDA EP when it is actually available (e.g. CPU-only onnxruntime builds)
+        if torch.cuda.is_available() and "CUDAExecutionProvider" in onnxruntime.get_available_providers():
+            providers = [("CUDAExecutionProvider", {'device_id': self.local_rank})]
+        else:
+            providers = ["CPUExecutionProvider"]
         self.speech_tokenizer_session = onnxruntime.InferenceSession(model_path,
                                                                      sess_options=option,
-                                                                     providers=[("CUDAExecutionProvider", {'device_id': self.local_rank})])
+                                                                     providers=providers)
 
     def inference(self, feat, feat_lengths, device):
         speech_token = self.speech_tokenizer_session.run(None,

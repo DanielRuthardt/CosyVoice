@@ -71,6 +71,10 @@ class CosyVoiceModel:
         hift_state_dict = {k.replace('generator.', ''): v for k, v in torch.load(hift_model, map_location=self.device, weights_only=True).items()}
         self.hift.load_state_dict(hift_state_dict, strict=True)
         self.hift.to(self.device).eval()
+        if getattr(self, 'fp16', False) and self.device.type == 'cuda':
+            # store flow/hift weights in fp16 to fit low-VRAM GPUs (compute still runs under autocast)
+            self.flow = self.flow.half()
+            self.hift = self.hift.half()
 
     def load_jit(self, llm_text_encoder_model, llm_llm_model, flow_encoder_model):
         llm_text_encoder = torch.jit.load(llm_text_encoder_model, map_location=self.device)
