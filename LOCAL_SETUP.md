@@ -57,7 +57,18 @@ Useful flags: `--speed 1.2`, `--no-play`, `--out DIR`, and voice cloning via
 `--prompt my_voice.wav --prompt-text "transcript of that audio"`.
 Default voice is the bundled Chinese-female prompt (`asset/zero_shot_prompt.wav`);
 CosyVoice3 clones any language with it (cross-lingual). WAVs are saved to `output/`.
-Note: model load takes ~1 minute per invocation — in interactive mode you pay it once.
+Note: model load takes ~1 minute per invocation — in interactive mode you pay it once,
+and the daemon above removes that cost entirely.
+
+Device selection (`--device auto|cpu|cuda`, default `auto`):
+`auto` uses the daemon when running, else GPU if available; `cpu`/`cuda` force a
+local load on that device (bypassing the daemon). `--gpu N` picks the local CUDA
+device index. The daemon's own device is fixed at its startup — to run it on a
+specific GPU: `CUDA_VISIBLE_DEVICES=1 ./tts_daemon.sh start`.
+
+Backend note: this stack is CUDA-only for GPU work (PyTorch's Vulkan backend was
+unmaintained and never covered CosyVoice's ops; ONNX Runtime has no official
+Vulkan EP). CPU always works as a fallback.
 
 ### Web UI
 

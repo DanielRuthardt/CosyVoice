@@ -17,6 +17,11 @@ Options:
     --out DIR           directory for saved WAVs (default: output/)
     --no-play           save only, don't play
     --model DIR         model directory (default: pretrained_models/Fun-CosyVoice3-0.5B)
+    --device {auto,cpu,cuda}
+                        auto: use daemon if running, else GPU when available (default)
+                        cpu/cuda: always load the model locally on that device
+                        (bypasses the daemon, whose device is fixed at its startup)
+    --gpu N             local CUDA device index for local loading (default: first GPU)
     --no-daemon         never use the daemon, always load the model locally
 
 Interactive mode commands: :q to quit. Everything else is treated as text to speak.
@@ -112,9 +117,10 @@ def daemon_speak(url, text, args):
 
 def load_model(args):
     import torch
-    if not torch.cuda.is_available():
+    use_cuda = torch.cuda.is_available()
+    if not use_cuda and args.device == 'auto':
         print('WARNING: CUDA not available, falling back to CPU (very slow).', file=sys.stderr)
-    print(f'Loading {args.model} on {"GPU" if torch.cuda.is_available() else "CPU"} '
+    print(f'Loading {args.model} on {"GPU" if use_cuda else "CPU"} '
           f'(first load takes ~1 minute)...', flush=True)
     t0 = time.time()
     from cosyvoice.cli.cosyvoice import AutoModel
@@ -157,18 +163,31 @@ def main():
     parser.add_argument('--out', default='output')
     parser.add_argument('--no-play', action='store_true')
     parser.add_argument('--model', default=DEFAULT_MODEL)
+    parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto',
+                        help='auto: daemon if running else GPU-when-available; cpu/cuda force local loading')
+    parser.add_argument('--gpu', type=int, default=None, help='local CUDA device index for local loading')
     parser.add_argument('--no-daemon', action='store_true', help='ignore the TTS daemon, load model locally')
     args = parser.parse_args()
 
     if not os.path.exists(args.prompt):
         sys.exit(f'prompt audio not found: {args.prompt}')
 
-    url = None if args.no_daemon else daemon_url()
+    # device selection must happen before torch gets imported anywhere
+    if args.device == 'cpu':
+        os.environ['CUDA_VISIBLE_DEVICES'] = ''
+    elif args.gpu is not None:
+        os.environ['CUDA_VISIBLE_DEVICES'] = str(args.gpu)
+
+    url = None
+    if not args.no_daemon and args.device == 'auto':
+        url = daemon_url()
     model = None
     if url:
         print(f'Using TTS daemon at http://127.0.0.1:{DAEMON_PORT} (fast path).', flush=True)
     else:
-        if not args.no_daemon:
+        if args.device != 'auto':
+            print(f'Device forced to {args.device.upper()} - loading model locally.', flush=True)
+        elif not args.no_daemon:
             print('TTS daemon not running - loading model locally '
                   '(tip: ./tts_daemon.sh start for instant synthesis).', flush=True)
         model = load_model(args)
