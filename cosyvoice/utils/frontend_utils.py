@@ -39,13 +39,14 @@ def remove_bracket(text):
 
 
 # spell Arabic numerals
-def spell_out_number(text: str, inflect_parser):
+# local patch: min_digits - shorter digit runs are kept as they are
+def spell_out_number(text: str, inflect_parser, min_digits=1):
     new_text = []
     st = None
     for i, c in enumerate(text):
         if not c.isdigit():
             if st is not None:
-                num_str = inflect_parser.number_to_words(text[st: i])
+                num_str = inflect_parser.number_to_words(text[st: i]) if i - st >= min_digits else text[st: i]
                 new_text.append(num_str)
                 st = None
             new_text.append(c)
@@ -53,7 +54,7 @@ def spell_out_number(text: str, inflect_parser):
             if st is None:
                 st = i
     if st is not None and st < len(text):
-        num_str = inflect_parser.number_to_words(text[st:])
+        num_str = inflect_parser.number_to_words(text[st:]) if len(text) - st >= min_digits else text[st:]
         new_text.append(num_str)
     return ''.join(new_text)
 
@@ -91,6 +92,10 @@ def split_paragraph(text: str, tokenize, lang="zh", token_max_n=80, token_min_n=
     st = 0
     utts = []
     for i, c in enumerate(text):
+        # local patch: no split inside numbers ("0.7", "14:30", "2.3.0", "12.345"), which would
+        # leave "0." and "7 s" in separate segments when a long text is split there
+        if c in '.:' and 0 < i < len(text) - 1 and text[i - 1].isdigit() and text[i + 1].isdigit():
+            continue
         if c in pounc:
             if len(text[st: i]) > 0:
                 utts.append(text[st: i] + c)

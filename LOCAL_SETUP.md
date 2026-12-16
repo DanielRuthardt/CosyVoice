@@ -267,8 +267,9 @@ Notes:
   partial downloads in `~/.cache/modelscope/hub/pengzhendong/wetext`): each attempt cost
   10–90 s of startup and then failed anyway. Its rules cover English and Chinese only, and
   any non-Chinese text would get the English ones. Fun-CosyVoice3 does not need it: it
-  normalizes numbers/symbols in the LLM. Caveat that remains: for non-Chinese text the
-  frontend still spells out digits in English (`spell_out_number`, inflect) — German too.
+  normalizes numbers/symbols in the LLM. The frontend leaves digits to the LLM as well
+  (patched `spell_out_number`, which spelled every digit run out in English, German text
+  included); only runs of 5+ digits, which the LLM garbles, are still spelled out in English.
 - **VRAM contention**: any other GPU process (e.g. LM Studio / llama-server) must be
   stopped before loading CosyVoice — weights alone need ~2.6GB.
 - If you ever OOM anyway: cast the rest of the LLM to half as well (`self.llm.half()` after

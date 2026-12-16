@@ -163,7 +163,12 @@ class CosyVoiceFrontEnd:
             else:
                 if self.text_frontend == 'wetext':
                     text = self.en_tn_model.normalize(text)
-                text = spell_out_number(text, self.inflect_parser)
+                # local patch: digits are left to the LLM, which reads them in context and in the text's
+                # language (README: "Text Normalization"). Spelling every digit run out in English also
+                # did so in German text and broke decimals, versions, ordinals and amounts ("0.7" ->
+                # "zero.seven", "21st" -> "twenty-onest", "€60" -> "€sixty"). Only runs of 5+ digits are
+                # still spelled out (in English), as the LLM garbles those.
+                text = spell_out_number(text, self.inflect_parser, min_digits=5)
                 texts = list(split_paragraph(text, partial(self.tokenizer.encode, allowed_special=self.allowed_special), "en", token_max_n=80,
                                              token_min_n=60, merge_len=20, comma_split=False))
         texts = [i for i in texts if not is_only_punctuation(i)]
