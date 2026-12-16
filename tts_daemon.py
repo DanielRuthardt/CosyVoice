@@ -13,7 +13,8 @@ anything else $TTS_VOICE (default british_male) - names in voices/.
                       sent while it is generated, so playback can start after the first chunk
 
 Voices (prompt audio + transcript) are prepared once and cached - the default one at startup -
-instead of re-analysing the prompt audio for every sentence.
+instead of re-analysing the prompt audio for every sentence. Text is prepared per language
+(tts_text.py) for the numbers the model misreads, e.g. "15 s" -> "15 Sekunden" / "15 seconds".
 
 speak.py and tts_mcp.py detect a healthy daemon automatically and use it as a
 fast path (no model load per invocation). speak.py falls back to local loading
@@ -47,6 +48,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
 import tts_client  # stdlib only; knows the voices/ directory
+import tts_text  # stdlib only; numbers per language
 
 HOST = '127.0.0.1'
 PORT = int(os.environ.get('TTS_PORT', '50777'))
@@ -124,7 +126,7 @@ def health():
 
 
 def checked(req):
-    """Validate a request before any work starts; returns (model, text, prompt path, transcript)."""
+    """Validate a request before any work starts; returns (model, prepared text, prompt path, transcript)."""
     model = state['model']
     if model is None:
         raise HTTPException(503, 'model still loading')
@@ -139,7 +141,7 @@ def checked(req):
         prompt, prompt_text = tts_client.voice_for_text(text)
     if not os.path.exists(prompt):
         raise HTTPException(400, f'prompt audio not found: {prompt}')
-    return model, text, prompt, prompt_text
+    return model, tts_text.prepare(text), prompt, prompt_text
 
 
 def pcm16(speech, rate):

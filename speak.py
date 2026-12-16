@@ -56,6 +56,7 @@ os.chdir(REPO_DIR)
 sys.path.insert(0, REPO_DIR)
 
 import tts_client  # noqa: E402  (stdlib only; shared with tts_mcp.py)
+import tts_text  # noqa: E402  (stdlib only; numbers per language - the daemon applies it itself)
 
 DEFAULT_MODEL = 'pretrained_models/Fun-CosyVoice3-0.5B'
 
@@ -162,7 +163,7 @@ def local_speak(model, text, args, save):
     t0 = time.time()
     speech = None
     prompt, prompt_text = voice_of(text, args)
-    for batch in model.inference_zero_shot(text, prompt_text, prompt,
+    for batch in model.inference_zero_shot(tts_text.prepare(text), prompt_text, prompt,
                                            stream=False, speed=args.speed):
         # multi-sentence input yields one chunk per sentence - concatenate them all
         speech = batch['tts_speech'] if speech is None else torch.cat([speech, batch['tts_speech']], dim=1)

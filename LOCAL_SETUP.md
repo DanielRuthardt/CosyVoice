@@ -142,6 +142,35 @@ handshake and the stateless 2026-07-28 revision. Settings are environment variab
 The first call after a reboot waits while the daemon loads the model (10–20 s); the MCP
 server reports progress meanwhile.
 
+### Numbers
+
+Fun-CosyVoice3 reads digits itself, in context and in the text's language ("Der 3. Versuch"
+→ "der dritte Versuch", "0,7" → "null Komma sieben", "€60" → "sixty euros"), so the frontend
+leaves them to it (local patch; upstream spelled every digit run out in English, German text
+included). `tts_text.py` handles what the model still got wrong. The daemon applies it to every
+request, so MCP agents get it too, and `speak.py` applies it when synthesizing locally. German
+text (detected as for the voice) gets the German rules, other text the English ones:
+
+| Model alone | Example | Sent as (German / English) |
+|---|---|---|
+| 5+ digits garbled | 12345, 50777 | "zwölftausend dreihundertfünfundvierzig" / "12,345" |
+| x/y read as two numbers | 24/24 | "24 von 24" / "24 of 24" |
+| s, ms, min, h read as letters | 15 s, 250 ms | "15 Sekunden" / "15 seconds" |
+| German decimal point read as thousands | 2.5 → "2005", 2.3 GB → "2003 GB" | "2,5" — not after Python, Version, …, nor in dates ("am 2.5.") |
+| German clock times garbled | 14:30 Uhr, 9:05 Uhr | "14 Uhr 30", "9 Uhr 5" |
+| German "1" before a noun | "eins Datei", "ein Warnung" | "eine Datei", "nach einer Sekunde" (gender guessed from the noun's ending) |
+
+Checked with Whisper transcripts of three takes per sentence through the daemon (2026-12-16):
+every number was right in 87 of 90 German and 38 of 42 English takes (41 of 42 in an earlier
+run). The upstream frontend had read every German number in English and broken English ones
+like "21st", "2.3.0" and "€60". Whisper cannot tell German from English number words, so the
+language was checked by ear. Not covered: the accusative ("ein Test" where German needs
+"einen Test"), product versions not preceded by a known word ("mcp 2.3" is read "zwei Komma
+drei"), IDs with a leading zero or 16+ digits (from 5 digits on, the frontend spells them out
+in English). With
+`COSYVOICE_WETEXT=1`, wetext's English rules run on German text first. Tests:
+`.venv/bin/python -m unittest -v test_tts_text`.
+
 ### Using a different model
 
 The model is just a directory under `pretrained_models/` — downloaded once, reused
@@ -269,7 +298,9 @@ Notes:
   any non-Chinese text would get the English ones. Fun-CosyVoice3 does not need it: it
   normalizes numbers/symbols in the LLM. The frontend leaves digits to the LLM as well
   (patched `spell_out_number`, which spelled every digit run out in English, German text
-  included); only runs of 5+ digits, which the LLM garbles, are still spelled out in English.
+  included); only runs of 5+ digits, which the LLM garbles, are still spelled out in English —
+  for the daemon and `speak.py`, `tts_text.py` has turned those into German words or grouped
+  digits before (see "Numbers").
 - **VRAM contention**: any other GPU process (e.g. LM Studio / llama-server) must be
   stopped before loading CosyVoice — weights alone need ~2.6GB.
 - If you ever OOM anyway: cast the rest of the LLM to half as well (`self.llm.half()` after
@@ -281,7 +312,8 @@ Notes:
 Local patches to upstream code are committed on `main`: `3a1c898` (fp16 weight storage,
 ONNX Runtime provider checks, webui `--fp16`), `b59c86f` and `f9f3ba0` (audio I/O via
 soundfile for torchaudio >= 2.9), `2232513`, `1b3fdb4` and `92e1b9e` (faster LLM decoding,
-streaming fixes, wetext opt-in). `git log --oneline origin/main..main` lists every local
+streaming fixes, wetext opt-in), `be009ee` (digits left to the LLM, no sentence split inside
+numbers). `git log --oneline origin/main..main` lists every local
 commit, including helper scripts and docs. Repo-local git identity is
 set to a placeholder (`Daniel <daniel@localhost>`) — change with:
 `git config user.name/user.email`.
