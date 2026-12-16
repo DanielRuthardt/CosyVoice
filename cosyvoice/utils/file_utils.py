@@ -16,6 +16,7 @@
 
 import os
 import json
+import soundfile
 import torch
 import torchaudio
 import logging
@@ -42,7 +43,10 @@ def read_json_lists(list_file):
 
 
 def load_wav(wav, target_sr, min_sr=16000):
-    speech, sample_rate = torchaudio.load(wav, backend='soundfile')
+    # read via soundfile directly: torchaudio>=2.9 ignores backend='soundfile' and
+    # routes load() through TorchCodec/FFmpeg. Same result: float32 in [-1, 1], (channels, frames)
+    speech, sample_rate = soundfile.read(wav, dtype='float32', always_2d=True)
+    speech = torch.from_numpy(speech.T)
     speech = speech.mean(dim=0, keepdim=True)
     if sample_rate != target_sr:
         assert sample_rate >= min_sr, 'wav sample rate {} must be greater than {}'.format(sample_rate, target_sr)

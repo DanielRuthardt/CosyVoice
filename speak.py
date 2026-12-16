@@ -150,8 +150,8 @@ def load_model(args):
 
 
 def local_speak(model, text, args, save):
+    import soundfile
     import torch
-    import torchaudio
     t0 = time.time()
     speech = None
     for batch in model.inference_zero_shot(text, args.prompt_text, args.prompt,
@@ -161,7 +161,9 @@ def local_speak(model, text, args, save):
     if speech is None:
         raise RuntimeError('model produced no audio')
     path = out_path(args) if save else temp_wav_path()
-    torchaudio.save(path, speech, model.sample_rate)
+    # soundfile instead of torchaudio.save (torchaudio>=2.9 needs TorchCodec/FFmpeg for I/O);
+    # same format the daemon serves: 16-bit PCM WAV
+    soundfile.write(path, speech.numpy().T.squeeze(), model.sample_rate, format='WAV', subtype='PCM_16')
     print_generation(t0, path if save else None)
     return path
 

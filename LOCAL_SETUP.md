@@ -161,9 +161,13 @@ uv pip install --upgrade torch torchaudio \
 ```
 
 Notes:
-- The inference code already uses `weights_only=True` in every `torch.load`, so no
-  patches are needed for newer PyTorch (>= 2.6 flipped that default). Training
-  scripts (`cosyvoice/bin/`) still use the old style — irrelevant for inference.
+- torchaudio >= 2.9 routes `load()`/`save()` through TorchCodec (needs FFmpeg) and removed
+  `info()`. The local workflow reads/writes audio with `soundfile` instead (patched:
+  `load_wav` in `cosyvoice/utils/file_utils.py`, `speak.py`, `webui.py`). Upstream scripts
+  that still call `torchaudio.save` (`example.py`, `runtime/python/*/client.py`) need the
+  same change before they work with torch 2.11.
+- `weights_only=True` is already used in every inference `torch.load` (PyTorch >= 2.6
+  flipped that default). Training scripts (`cosyvoice/bin/`) still use the old style.
 - On 8GB+ cards the fp16 weight compression is optional; `speak.py`/the daemon
   enable it automatically when CUDA is present, which is fine to keep (less VRAM,
   same quality in practice).
