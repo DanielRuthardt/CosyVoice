@@ -192,7 +192,11 @@ Notes:
   rate-limited/blocked this machine ("操作过于频繁" / auth errors). Synthesis still works —
   Fun-CosyVoice3 normalizes numbers/symbols natively in the LLM. The frontend retries on
   every startup; if you see `no frontend is avaliable` in logs, it will fix itself once
-  ModelScope unblocks (or run from a network that isn't blocked).
+  ModelScope unblocks (or run from a network that isn't blocked). Still the case on the
+  RTX 5060 machine ("Authentication token does not exist", partial downloads into
+  `~/.cache/modelscope/hub/pengzhendong/wetext`); the retries can stretch a daemon start
+  to ~2.5 min, close to the 3-minute wait in `tts_daemon.sh start` — if it reports
+  "not healthy", check `./tts_daemon.sh status` again a bit later.
 - **VRAM contention**: any other GPU process (e.g. LM Studio / llama-server) must be
   stopped before loading CosyVoice — weights alone need ~2.6GB.
 - If you ever OOM anyway: also cast the LLM to half (`self.llm.half()` after load in
