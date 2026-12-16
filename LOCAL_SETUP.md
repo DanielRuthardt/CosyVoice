@@ -1,19 +1,33 @@
-# Local Setup Notes (Quadro P600, 4GB VRAM)
+# Local Setup Notes
 
-Setup completed 2026-12-13. Everything below is already done — this file just documents it.
+This checkout adds a local text-to-speech setup to upstream Fun-CosyVoice3. It started on
+2026-12-13 on a Quadro P600 (Pascal, 4GB) and has run on an RTX 5060 Laptop GPU
+(Blackwell, 8GB) since 2026-12-14. `./local_setup.sh` builds the environment for the GPU
+it finds, from Maxwell to Blackwell, or CPU-only (see
+[Rebuilding on another machine](#rebuilding-on-another-machine)). The current state is
+tested on the RTX 5060 only.
 
-**2026-12-14: moved to an RTX 5060 Laptop GPU (Blackwell, 8GB).** The venv there is
-rebuilt by `./local_setup.sh` (torch 2.11.0+cu128) — see
-[Rebuilding on another machine](#rebuilding-on-another-machine).
-The Environment section below describes the original P600 venv.
+What it adds:
+- `local_setup.sh`: one-step, re-runnable environment build (venvs, model download, checks)
+- `tts_daemon.py`, `tts_daemon.sh`: keep the model loaded; speech is streamed on GPUs fast
+  enough for it
+- `speak.py`: speech from the command line; `tts_mcp.py`: MCP server, so agents can speak
+- `voices/`: a British English and an Austrian German voice, chosen by the text's language
+- `tts_text.py`: rewrites the numbers the model misreads, per language
+- patches to upstream code, each marked `# local patch:` (listed under [Git](#git))
+- `tests/`: unit tests, an MCP end-to-end suite, a speech-token check
 
 ## Environment
 
-- Python 3.10 venv at `.venv/` (created with `uv`, system Python is 3.14 which is too new)
-- PyTorch 2.3.1+cu121 — CUDA works on the Pascal P600 (sm_61)
-- ONNX Runtime: **CPU build** (`onnxruntime==1.18.0`). The GPU build was skipped because it
-  needs system cuDNN 9, which conflicts with torch's bundled cuDNN 8. Provider-selection
-  patches in `cosyvoice/cli/frontend.py` and `cosyvoice/utils/onnx.py` make this safe.
+- Python 3.10 venvs, created with `uv` (the system Python is too new): `.venv/` for the TTS
+  stack, `.venv-mcp/` for the MCP server
+- PyTorch 2.11.0 in the build for the GPU: `+cu126` (Maxwell, Pascal, Volta), `+cu128`
+  (Turing to Blackwell) or `+cpu`, picked by `local_setup.sh`. The original P600 venv had
+  2.3.1+cu121.
+- ONNX Runtime: **CPU build** (`onnxruntime==1.18.0`); it only analyses voice prompts. The
+  GPU build needs a system cuDNN 9, which clashed with the cuDNN 8 bundled with the original
+  torch. Provider-selection patches in `cosyvoice/cli/frontend.py` and
+  `cosyvoice/utils/onnx.py` make this safe.
 - Skipped from `requirements.txt`: `deepspeed` (training only), `tensorrt-cu12*`
   (deployment only, and TRT 10 doesn't support Pascal anyway).
 
@@ -40,12 +54,12 @@ Recommended allocator setting (reduces fragmentation):
 
 ### TTS daemon (keep-warm server) — recommended
 
-The model takes ~1 minute to load per `speak.py` invocation. The daemon keeps it
-loaded in memory and serves synthesis over HTTP on 127.0.0.1:50777; `speak.py`
-detects it automatically and skips the load entirely:
+Without the daemon, every `speak.py` invocation loads the model (~1 minute on the P600,
+~10 s on the RTX 5060). The daemon keeps it loaded in memory and serves synthesis over
+HTTP on 127.0.0.1:50777; `speak.py` detects it automatically and skips the load entirely:
 
 ```sh
-./tts_daemon.sh start     # loads model once (~1 min), then stays ready
+./tts_daemon.sh start     # loads the model once (P600 ~1 min, RTX 5060 ~15 s), then stays ready
 ./tts_daemon.sh status    # health check
 ./tts_daemon.sh logs      # follow daemon log (.daemon/tts_daemon.log)
 ./tts_daemon.sh stop|restart
@@ -97,8 +111,9 @@ voices from `voices/` (for the daemon, and so for MCP agents: when it starts). O
 synthesize locally write WAVs to `output/` — interactive and daemon runs play
 audio without saving files. Through the daemon the audio is streamed into the player (on a
 GPU fast enough for it, see above), so it starts after ~0.6 s.
-Note: model load takes ~1 minute per invocation — in interactive mode you pay it once,
-and the daemon above removes that cost entirely.
+Note: without the daemon, each invocation loads the model (P600 ~1 minute, RTX 5060
+~10 s) — in interactive mode you pay it once, and the daemon above removes that cost
+entirely.
 
 Device selection (`--device auto|cpu|cuda`, default `auto`):
 `auto` uses the daemon when running, else GPU if available; `cpu`/`cuda` force a

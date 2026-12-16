@@ -7,9 +7,9 @@ Usage:
     echo "text" | ./speak.py -          # read text from stdin (one-shot)
 
 If the TTS daemon is running (./tts_daemon.sh start), synthesis goes through
-it - no ~1 minute model load per invocation - and, on a GPU fast enough for it,
-its audio is streamed into the player while it is generated, so playback starts
-after about a second.
+it - no model load per invocation (up to a minute on a small GPU) - and, on a
+GPU fast enough for it, its audio is streamed into the player while it is
+generated, so playback starts after about a second.
 Otherwise the model is loaded locally in this process (slower first call,
 works standalone).
 
@@ -150,7 +150,7 @@ def load_model(args):
     if not use_cuda and args.device == 'auto':
         print('WARNING: CUDA not available, falling back to CPU (very slow).', file=sys.stderr)
     print(f'Loading {args.model} on {"GPU" if use_cuda else "CPU"} '
-          f'(first load takes ~1 minute)...', flush=True)
+          f'(10 s to a minute, depending on the GPU)...', flush=True)
     t0 = time.time()
     from cosyvoice.cli.cosyvoice import AutoModel
     model = AutoModel(model_dir=args.model, fp16=torch.cuda.is_available())

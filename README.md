@@ -1,3 +1,9 @@
+> **About this fork:** it adds a local text-to-speech setup to Fun-CosyVoice3: a one-step
+> environment build for NVIDIA GPUs from Maxwell to Blackwell (or CPU only), a keep-warm
+> daemon, `speak.py`, an MCP server so agents can speak, voices chosen by the text's
+> language, and numbers read per language. See [LOCAL_SETUP.md](LOCAL_SETUP.md). Everything
+> below is the upstream README.
+
 ![SVG Banners](https://svg-banners.vercel.app/api?type=origin&text1=CosyVoice🤠&text2=Text-to-Speech%20💖%20Large%20Language%20Model&width=800&height=210)
 
 ## 👉🏻 CozyVoice Model 👈🏻
