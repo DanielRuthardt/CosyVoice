@@ -2,7 +2,8 @@
 """tts_mcp.py - MCP server that lets agents speak through the shared CosyVoice TTS daemon.
 
 Tools:
-    speak               synthesize text and play it on this machine's speakers
+    speak               say text on this machine's speakers; the audio is streamed from the daemon
+                        while it is generated, so playback starts after about a second
                         (returns when playback has finished)
     synthesize_to_file  synthesize text into a new WAV file without playing it
 
@@ -26,8 +27,8 @@ Environment (set in the MCP client config):
                            off: never start it; tools fail until `./tts_daemon.sh start`
     TTS_MCP_START_TIMEOUT  seconds a tool call waits for a loading daemon (default 300)
     TTS_MCP_MAX_CHARS      longest accepted text (default 2000)
-    TTS_MCP_PLAYER         playback command; the WAV path is appended
-                           (default: pw-play, else aplay -q)
+    TTS_PLAYER             playback command reading raw 16-bit mono PCM from stdin; {rate} is
+                           replaced by the sample rate (default: pw-play --raw, else aplay)
     TTS_PORT, TTS_MODEL    as for the daemon (see tts_daemon.py)
 """
 import os
@@ -45,19 +46,15 @@ if os.path.realpath(sys.prefix) != os.path.realpath(VENV_DIR):
 
 import contextlib
 import fcntl
-import glob
+import http.client
 import io
-import json
 import logging
 import shlex
 import shutil
-import signal
 import subprocess
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 import wave
 from datetime import datetime
 from typing import Annotated
@@ -65,12 +62,12 @@ from typing import Annotated
 import anyio
 from pydantic import Field
 
+import tts_client  # stdlib only; shared with speak.py
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-BASE_URL = 'http://127.0.0.1:{}'.format(os.environ.get('TTS_PORT', '50777'))
 DAEMON_SH = os.path.join(REPO_DIR, 'tts_daemon.sh')
 RUN_DIR = os.path.join(REPO_DIR, '.daemon')
 PID_FILE = os.path.join(RUN_DIR, 'tts_daemon.pid')
@@ -90,11 +87,8 @@ log = logging.getLogger('tts_mcp')
 # ---------- daemon access (blocking; called from worker threads) ----------
 
 def daemon_ready():
-    try:
-        with urllib.request.urlopen(BASE_URL + '/health', timeout=2) as resp:
-            return json.load(resp).get('status') == 'ok'
-    except (OSError, ValueError):
-        return False
+    info = tts_client.health()
+    return bool(info) and info.get('status') == 'ok'
 
 
 def daemon_alive():
@@ -128,20 +122,13 @@ def daemon_log_tail(lines=15):
 
 
 def synthesize(text, speed):
-    """POST /tts; returns the WAV bytes (mono 16-bit PCM)."""
-    req = urllib.request.Request(BASE_URL + '/tts', data=json.dumps({'text': text, 'speed': speed}).encode(),
-                                 headers={'Content-Type': 'application/json'})
+    """Complete WAV (mono 16-bit PCM) from /tts - for files, where streaming gains nothing."""
     try:
-        with urllib.request.urlopen(req, timeout=1800) as resp:
+        with tts_client.request('/tts', {'text': text, 'speed': speed}) as resp:
             return resp.read()
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode('utf-8', 'replace')
-        try:
-            detail = json.loads(detail).get('detail', detail)
-        except (ValueError, AttributeError):
-            pass
-        raise ToolError(f'The TTS daemon rejected the request (HTTP {e.code}): {detail}') from None
-    except OSError as e:
+    except tts_client.DaemonError as e:
+        raise ToolError(str(e)) from None
+    except (http.client.HTTPException, OSError) as e:
         raise ToolError(f'Lost the connection to the TTS daemon during synthesis: {e}') from None
 
 
@@ -177,25 +164,6 @@ async def ensure_daemon(ctx):
 # ---------- playback ----------
 
 SETPRIV = shutil.which('setpriv')
-TEMP_PREFIX = 'tts_mcp_'
-active_wavs = set()  # temporary playback files that exist right now
-
-
-def remove_wavs_on_sigterm(signum, frame):
-    # Python's default SIGTERM exit skips `finally`; the player itself stops via --pdeathsig
-    for path in list(active_wavs):
-        with contextlib.suppress(OSError):
-            os.remove(path)
-    signal.signal(signal.SIGTERM, signal.SIG_DFL)
-    os.kill(os.getpid(), signal.SIGTERM)
-
-
-def sweep_stale_wavs(max_age=3600):
-    """Remove playback files left behind by a server that was SIGKILLed mid-playback."""
-    for path in glob.glob(os.path.join(tempfile.gettempdir(), TEMP_PREFIX + '*.wav')):
-        with contextlib.suppress(OSError):
-            if time.time() - os.path.getmtime(path) > max_age:
-                os.remove(path)
 
 
 def player_env():
@@ -206,17 +174,6 @@ def player_env():
     if 'XDG_RUNTIME_DIR' not in env and os.path.isdir(runtime_dir):
         env['XDG_RUNTIME_DIR'] = runtime_dir
     return env
-
-
-def player_command():
-    custom = os.environ.get('TTS_MCP_PLAYER')
-    if custom:
-        return shlex.split(custom)
-    for name, extra in (('pw-play', []), ('aplay', ['-q'])):
-        path = shutil.which(name)
-        if path:
-            return [path] + extra
-    return None
 
 
 @contextlib.asynccontextmanager
@@ -236,28 +193,33 @@ async def playback_turn():
         os.close(fd)  # releases the lock
 
 
-async def play(path):
-    cmd = player_command()
+async def play_stream(reader, rate):
+    """Play raw PCM from reader as it arrives, in this machine's playback turn; returns seconds played."""
+    cmd = tts_client.raw_player_command(rate)
     if cmd is None:
-        raise ToolError('No audio player found (tried pw-play and aplay); set TTS_MCP_PLAYER, '
+        raise ToolError('No audio player found (tried pw-play and aplay); set TTS_PLAYER, '
                         'or use synthesize_to_file instead.')
     # --pdeathsig: the player stops even if this server is killed without a chance to clean up
-    run = ([SETPRIV, '--pdeathsig', 'TERM', '--'] if SETPRIV else []) + cmd + [path]
+    run = ([SETPRIV, '--pdeathsig', 'TERM', '--'] if SETPRIV else []) + cmd
     async with playback_turn():
         with tempfile.TemporaryFile() as errors:
-            proc = await anyio.open_process(run, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                            stderr=errors, env=player_env())
+            player = subprocess.Popen(run, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                      stderr=errors, env=player_env())
             try:
-                await proc.wait()
+                copied, error = await anyio.to_thread.run_sync(tts_client.pump, reader, player,
+                                                               abandon_on_cancel=True)
+                await anyio.to_thread.run_sync(player.wait, abandon_on_cancel=True)
             except BaseException:  # call cancelled or client gone: stop the audio right away
-                proc.kill()
-                with anyio.CancelScope(shield=True):
-                    await proc.wait()
+                player.kill()
+                player.wait()
                 raise
-            if proc.returncode != 0:
+            if error is not None:
+                raise ToolError(f'The audio stream from the TTS daemon broke off: {error}')
+            if player.returncode != 0:
                 errors.seek(0)
-                raise ToolError(f'Audio playback failed ({shlex.join(cmd)} exited with {proc.returncode}): '
+                raise ToolError(f'Audio playback failed ({shlex.join(cmd)} exited with {player.returncode}): '
                                 + errors.read().decode('utf-8', 'replace').strip()[-500:])
+    return copied / 2 / rate
 
 
 # ---------- MCP server ----------
@@ -291,24 +253,35 @@ def clean(text):
 async def speak(ctx: Context, text: Text, speed: Speed = 1.0) -> str:
     """Say something out loud on the user's computer; returns when it has been played.
 
-    Speech from several agents is queued, so it never overlaps.
+    The audio streams while it is generated, so it starts after about a second. Speech from
+    several agents is queued, so it never overlaps.
     """
     text = clean(text)
     note = await ensure_daemon(ctx)
+    info = await anyio.to_thread.run_sync(tts_client.health)
+    cancelled = threading.Event()
+
+    def open_speech():
+        reader, rate = tts_client.open_speech({'text': text, 'speed': speed}, info)
+        if cancelled.is_set():  # call cancelled while waiting for the first audio: tell the daemon
+            reader.close()
+        return reader, rate
+
     t0 = time.monotonic()
-    wav = await anyio.to_thread.run_sync(synthesize, text, speed, abandon_on_cancel=True)
-    synthesis = time.monotonic() - t0
-    fd, path = tempfile.mkstemp(prefix=TEMP_PREFIX, suffix='.wav')
-    active_wavs.add(path)
     try:
-        with os.fdopen(fd, 'wb') as f:
-            f.write(wav)
-        await play(path)
+        reader, rate = await anyio.to_thread.run_sync(open_speech, abandon_on_cancel=True)
+    except tts_client.DaemonError as e:
+        raise ToolError(str(e)) from None
+    except BaseException:
+        cancelled.set()
+        raise
+    first_audio = time.monotonic() - t0
+    try:
+        seconds = await play_stream(reader, rate)
     finally:
-        active_wavs.discard(path)
-        os.remove(path)
-    seconds, _ = wav_info(wav)
-    return ' '.join(filter(None, [f'Spoke {seconds:.1f}s of audio (synthesis took {synthesis:.1f}s).', note]))
+        reader.close()  # early close (cancelled call) makes the daemon stop after the current sentence
+    return ' '.join(filter(None, [f'Spoke {seconds:.1f}s of audio; the first audio was ready after '
+                                  f'{first_audio:.1f}s.', note]))
 
 
 @mcp.tool(title='Synthesize speech to a WAV file', annotations=ToolAnnotations(
@@ -359,8 +332,6 @@ def eager_start():
 
 
 if __name__ == '__main__':
-    signal.signal(signal.SIGTERM, remove_wavs_on_sigterm)
-    sweep_stale_wavs()
     if AUTOSTART == 'eager':
         threading.Thread(target=eager_start, daemon=True).start()
     mcp.run()  # stdio

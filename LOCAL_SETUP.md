@@ -64,9 +64,16 @@ Voices (prompt audio + transcript) are analysed once and then cached, the defaul
 startup; a short warm-up synthesis at startup takes the one-time CUDA warm-up (~2 s), so
 even the first request is fast.
 
+Besides `/tts` (a complete WAV), `/tts/stream` sends raw 16-bit PCM while it is generated:
+`speak.py` and the MCP server pipe it straight into the player, so speech starts after
+~0.6 s instead of after the whole text (GPU daemons only; a CPU daemon could not keep up,
+so clients use `/tts` there). A client that disconnects stops the generation within a second.
+
 ### Speech helper (`speak.py`) — recommended for everyday use
 
-Simple CLI that synthesizes text and plays it back (uses `pw-play`/`aplay`):
+Simple CLI that synthesizes text and plays it back (raw PCM into `pw-play`, else `aplay`;
+`TTS_PLAYER` overrides that: a command reading 16-bit mono PCM from stdin, with `{rate}`
+replaced by the sample rate):
 
 ```sh
 ./speak.py "Hello, how are you?"        # one-shot: generate + play
@@ -79,7 +86,8 @@ Useful flags: `--speed 1.2`, `--no-play`, `--out DIR`, and voice cloning via
 Default voice is the bundled Chinese-female prompt (`asset/zero_shot_prompt.wav`);
 CosyVoice3 clones any language with it (cross-lingual). Only one-shot runs that
 synthesize locally write WAVs to `output/` — interactive and daemon runs play
-audio without saving files.
+audio without saving files. Through the daemon the audio is streamed into the player, so
+it starts after ~0.6 s.
 Note: model load takes ~1 minute per invocation — in interactive mode you pay it once,
 and the daemon above removes that cost entirely.
 
@@ -96,8 +104,8 @@ Vulkan EP). CPU always works as a fallback.
 ### MCP server for agents (`tts_mcp.py`)
 
 Gives MCP clients (OpenCode, Claude Code, ...) text-to-speech through the daemon: tool
-`speak` says text out loud and returns once it has been played; `synthesize_to_file`
-writes a WAV instead (default: `output/mcp_*.wav`). Every agent session runs its own
+`speak` says text out loud (streamed: playback starts after ~0.6 s) and returns once it
+has been played; `synthesize_to_file` writes a WAV instead (default: `output/mcp_*.wav`). Every agent session runs its own
 small copy of the server (stdio, no torch), and all copies share the one daemon:
 
 - No daemon running? The first tool call starts it (`tts_daemon.sh start --no-wait`, so
@@ -125,7 +133,7 @@ handshake and the stateless 2026-07-28 revision. Settings are environment variab
 | `TTS_MCP_AUTOSTART` | `lazy` | `lazy`: start the daemon on first use; `eager`: as soon as an agent session starts; `off`: never |
 | `TTS_MCP_START_TIMEOUT` | `300` | seconds a call waits for the model to load |
 | `TTS_MCP_MAX_CHARS` | `2000` | longest accepted text |
-| `TTS_MCP_PLAYER` | `pw-play`, else `aplay -q` | playback command (the WAV path is appended) |
+| `TTS_PLAYER` | `pw-play`, else `aplay` | playback command reading raw 16-bit mono PCM from stdin, `{rate}` = sample rate (shared with `speak.py`) |
 
 The first call after a reboot waits while the daemon loads the model (10–20 s); the MCP
 server reports progress meanwhile.
@@ -207,6 +215,11 @@ cd ~/Projects/CosyVoice
 Verified 2026-12-14 on an RTX 5060 Laptop GPU (Blackwell sm_120, 8GB, driver 620):
 torch 2.11.0+cu128, model load ~7–12s, first synthesis ~20s (one-time CUDA warm-up),
 then RTF ~0.6–0.7, peak VRAM ~3.3GB.
+
+After the speed work of 2026-12-16 (warm daemon, 10 s of English speech): first streamed
+audio after ~0.6 s (before: 4.1 s, no streaming), a complete WAV in 2.2 s (RTF 0.22, before
+0.39), daemon start ~15 s including the warm-up synthesis (before: 10–97 s, depending on
+ModelScope), daemon VRAM ~2.3 GB.
 
 Why `local_setup.sh` is more than `pip install -r requirements.txt` (each of these broke
 the earlier manual recipe):

@@ -7,12 +7,15 @@ Usage:
     echo "text" | ./speak.py -          # read text from stdin (one-shot)
 
 If the TTS daemon is running (./tts_daemon.sh start), synthesis goes through
-it - no ~1 minute model load per invocation. Otherwise the model is loaded
-locally in this process (slower first call, works standalone).
+it - no ~1 minute model load per invocation - and its audio is streamed into
+the player while it is generated, so playback starts after about a second.
+Otherwise the model is loaded locally in this process (slower first call,
+works standalone).
 
 WAV files are only written by one-shot runs that synthesize locally: the
-interactive REPL and daemon synthesis play audio without saving it (a
-temporary file is used for playback and removed afterwards).
+interactive REPL and daemon synthesis play audio without saving it (a local
+REPL uses a temporary file for playback and removes it afterwards).
+Playback: pw-play, else aplay, fed raw PCM; $TTS_PLAYER overrides it (see tts_client.py).
 
 Options:
     --prompt PATH       reference audio for voice cloning (default: asset/zero_shot_prompt.wav)
@@ -31,15 +34,13 @@ Options:
 Interactive mode commands: :q to quit. Everything else is treated as text to speak.
 """
 import argparse
-import json
+import io
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
+import wave
 from datetime import datetime
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -52,33 +53,42 @@ if os.path.exists(_VENV_PY) and os.path.realpath(sys.executable) != os.path.real
 os.chdir(REPO_DIR)
 sys.path.insert(0, REPO_DIR)
 
+import tts_client  # noqa: E402  (stdlib only; shared with tts_mcp.py)
+
 DEFAULT_MODEL = 'pretrained_models/Fun-CosyVoice3-0.5B'
 DEFAULT_PROMPT = 'asset/zero_shot_prompt.wav'
 # transcript of DEFAULT_PROMPT (Chinese female voice); CV3 speaks other languages with it too
 DEFAULT_PROMPT_TEXT = 'You are a helpful assistant.<|endofprompt|>希望你以后能够做的比我还好呦。'
-DAEMON_PORT = os.environ.get('TTS_PORT', '50777')
 
 
-def find_player():
-    for player in ('pw-play', 'aplay'):
-        path = shutil.which(player)
-        if path:
-            return [path] + (['-q'] if player == 'aplay' else [])
-    return None
+def play_pcm(reader, rate):
+    """Feed raw 16-bit mono PCM from reader to the player as it arrives; returns when played."""
+    cmd = tts_client.raw_player_command(rate)
+    if cmd is None:
+        print('WARNING: no audio player found (tried pw-play, aplay; or set TTS_PLAYER).', file=sys.stderr)
+        return
+    player = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL)
+    try:
+        _, error = tts_client.pump(reader, player)
+        player.wait()
+    except KeyboardInterrupt:
+        player.kill()
+        player.wait()
+        print('(playback interrupted)', file=sys.stderr)
+        return
+    if error is not None:
+        print(f'WARNING: the audio stream broke off: {error}', file=sys.stderr)
+    elif player.returncode != 0:
+        print(f'WARNING: {os.path.basename(cmd[0])} exited with {player.returncode}', file=sys.stderr)
 
 
 def play(wav_path, no_play):
     if no_play:
         return
-    cmd = find_player()
-    if cmd is None:
-        print('WARNING: no audio player found (tried pw-play, aplay). WAV saved instead.', file=sys.stderr)
-        return
-    try:
-        subprocess.run(cmd + [wav_path], check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except (subprocess.CalledProcessError, KeyboardInterrupt):
-        print('(playback interrupted)', file=sys.stderr)
+    with wave.open(wav_path) as w:
+        frames, rate = w.readframes(w.getnframes()), w.getframerate()
+    play_pcm(io.BytesIO(frames), rate)
 
 
 def out_path(args):
@@ -104,33 +114,25 @@ def print_generation(t0, saved_path=None):
 
 # ---------- daemon fast path ----------
 
-def daemon_url():
-    """Return the daemon base URL if it is healthy, else None."""
-    url = f'http://127.0.0.1:{DAEMON_PORT}'
-    try:
-        with urllib.request.urlopen(f'{url}/health', timeout=2) as resp:
-            info = json.load(resp)
-        return url if info.get('status') == 'ok' else None
-    except Exception:
-        return None
+def daemon_info():
+    """The daemon's health info if it is ready, else None."""
+    info = tts_client.health()
+    return info if info and info.get('status') == 'ok' else None
 
 
-def daemon_speak(url, text, args, save):
+def daemon_speak(info, text, args):
+    """Synthesize via the daemon, streaming the audio into the player (never saved)."""
     payload = {'text': text, 'speed': args.speed}
     if os.path.abspath(args.prompt) != os.path.abspath(DEFAULT_PROMPT):
         payload['prompt_path'] = os.path.abspath(args.prompt)
         payload['prompt_text'] = args.prompt_text
-    req = urllib.request.Request(
-        f'{url}/tts', data=json.dumps(payload).encode(),
-        headers={'Content-Type': 'application/json'})
     t0 = time.time()
-    with urllib.request.urlopen(req, timeout=1800) as resp:
-        wav_bytes = resp.read()
-    path = out_path(args) if save else temp_wav_path()
-    with open(path, 'wb') as f:
-        f.write(wav_bytes)
-    print_generation(t0, path if save else None)
-    return path
+    reader, rate = tts_client.open_speech(payload, info)
+    try:
+        print(f'  (audio starts after {time.time() - t0:.1f}s)', flush=True)
+        play_pcm(reader, rate)
+    finally:
+        reader.close()
 
 
 # ---------- local (in-process) path ----------
@@ -170,9 +172,12 @@ def local_speak(model, text, args, save):
 
 # ---------- main ----------
 
-def speak_once(text, args, url, model, save):
+def speak_once(text, args, info, model, save):
     print(f'Speaking: {text[:80]}{"..." if len(text) > 80 else ""}', flush=True)
-    wav = daemon_speak(url, text, args, save) if url else local_speak(model, text, args, save)
+    if info:
+        daemon_speak(info, text, args)
+        return
+    wav = local_speak(model, text, args, save)
     try:
         play(wav, args.no_play)
     finally:
@@ -210,19 +215,19 @@ def main():
     elif args.gpu is not None:
         os.environ['CUDA_VISIBLE_DEVICES'] = str(args.gpu)
 
-    url = None
+    info = None
     if not args.no_daemon and args.device == 'auto':
-        url = daemon_url()
+        info = daemon_info()
 
     # audio that would be neither played nor saved is pure waste - refuse early
-    if args.no_play and (url or interactive):
+    if args.no_play and (info or interactive):
         sys.exit('--no-play discards all audio in this mode (daemon and interactive '
                  'runs do not save WAVs); remove --no-play, or use a one-shot local '
                  'run with --no-daemon to get a saved file.')
 
     model = None
-    if url:
-        print(f'Using TTS daemon at http://127.0.0.1:{DAEMON_PORT} (fast path).', flush=True)
+    if info:
+        print(f'Using TTS daemon at {tts_client.DAEMON_URL} (fast path).', flush=True)
     else:
         if args.device != 'auto':
             print(f'Device forced to {args.device.upper()} - loading model locally.', flush=True)
@@ -236,7 +241,10 @@ def main():
         text = sys.stdin.read().strip() if stdin_mode else ' '.join(args.text).strip()
         if not text:
             sys.exit('no input text')
-        speak_once(text, args, url, model, save=url is None)
+        try:
+            speak_once(text, args, info, model, save=info is None)
+        except tts_client.DaemonError as e:
+            sys.exit(f'ERROR: {e}')
         return
 
     # interactive mode
@@ -252,7 +260,7 @@ def main():
         if line in (':q', ':quit', ':exit'):
             break
         try:
-            speak_once(line, args, url, model, save=False)  # REPL never saves files
+            speak_once(line, args, info, model, save=False)  # REPL never saves files
         except KeyboardInterrupt:
             print('(interrupted)', file=sys.stderr)
         except Exception as e:  # keep the session alive on a bad sentence

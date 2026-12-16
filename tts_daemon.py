@@ -5,6 +5,11 @@ Managed via ./tts_daemon.sh (start|stop|status|restart|logs).
 Listens on 127.0.0.1 only; port from $TTS_PORT (default 50777), model from
 $TTS_MODEL (default pretrained_models/Fun-CosyVoice3-0.5B).
 
+    GET  /health      status, device, sample rate, streaming support
+    POST /tts         {"text", "speed"?, "prompt_path"?, "prompt_text"?} -> complete WAV (16-bit PCM)
+    POST /tts/stream  same request -> raw 16-bit little-endian mono PCM (rate in X-Sample-Rate),
+                      sent while it is generated, so playback can start after the first chunk
+
 Voices (prompt audio + transcript) are prepared once and cached - the default one at startup -
 instead of re-analysing the prompt audio for every sentence.
 
@@ -16,9 +21,11 @@ import collections
 import io
 import itertools
 import os
+import queue
 import sys
 import threading
 import time
+import traceback
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -30,10 +37,11 @@ if os.path.exists(_VENV_PY) and os.path.realpath(sys.executable) != os.path.real
 os.chdir(REPO_DIR)
 sys.path.insert(0, REPO_DIR)
 
+import anyio
 import soundfile as sf
 import torch
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
 HOST = '127.0.0.1'
@@ -98,13 +106,16 @@ def load_model():
 
 @app.get('/health')
 def health():
-    return {'status': 'ok' if state['model'] is not None else 'loading',
+    model = state['model']
+    return {'status': 'ok' if model is not None else 'loading',
             'cuda': torch.cuda.is_available(),
+            'streaming': True,
+            'sample_rate': model.sample_rate if model is not None else None,
             'load_seconds': round(state['load_seconds'], 1) if state['load_seconds'] else None}
 
 
-@app.post('/tts')
-def tts(req: TTSRequest):
+def checked(req):
+    """Validate a request before any work starts; returns (model, text, prompt path, transcript)."""
     model = state['model']
     if model is None:
         raise HTTPException(503, 'model still loading')
@@ -112,10 +123,21 @@ def tts(req: TTSRequest):
     if not text:
         raise HTTPException(400, 'empty text')
     prompt = os.path.abspath(req.prompt_path) if req.prompt_path else DEFAULT_PROMPT
-    prompt_text = req.prompt_text or DEFAULT_PROMPT_TEXT
     if not os.path.exists(prompt):
         raise HTTPException(400, f'prompt audio not found: {prompt}')
+    return model, text, prompt, req.prompt_text or DEFAULT_PROMPT_TEXT
 
+
+def pcm16(speech, rate):
+    """Model output (1, n) float tensor -> raw 16-bit little-endian PCM, converted like /tts's WAV."""
+    buf = io.BytesIO()
+    sf.write(buf, speech.numpy().reshape(-1), rate, format='RAW', subtype='PCM_16', endian='LITTLE')
+    return buf.getvalue()
+
+
+@app.post('/tts')
+def tts(req: TTSRequest):
+    model, text, prompt, prompt_text = checked(req)
     with state['lock']:  # model inference is single-threaded; requests queue up
         spk_id = voice_for(model, prompt, prompt_text)
         chunks = list(model.inference_zero_shot(text, '', '', zero_shot_spk_id=spk_id,
@@ -129,6 +151,56 @@ def tts(req: TTSRequest):
     sf.write(buf, speech.numpy().T.squeeze(), model.sample_rate,
              format='WAV', subtype='PCM_16')
     return Response(content=buf.getvalue(), media_type='audio/wav')
+
+
+def stream_worker(model, text, prompt, prompt_text, speed, out, stop):
+    """Synthesize into `out` (PCM chunks, then None). Owns the model lock for the whole run, so a
+    client that disconnects cannot leave it held: on `stop` the LLM ends early, tts() finishes
+    normally (freeing its per-request state) and the remaining segments are skipped."""
+    try:
+        with state['lock']:
+            spk_id = voice_for(model, prompt, prompt_text)
+            stream = speed == 1.0  # CosyVoice changes speed only in non-streaming mode: then per sentence
+            for segment in model.frontend.text_normalize(text, split=True):
+                if stop.is_set():
+                    break
+                model_input = model.frontend.frontend_zero_shot(segment, '', '', model.sample_rate, spk_id)
+                # stop= ends the LLM early; tts() still finishes normally and frees its per-request state
+                for chunk in model.model.tts(**model_input, stream=stream, speed=speed, stop=stop):
+                    if not stop.is_set():
+                        out.put(pcm16(chunk['tts_speech'], model.sample_rate))
+    except Exception as e:
+        traceback.print_exc()
+        out.put(e)
+    finally:
+        out.put(None)
+
+
+@app.post('/tts/stream')
+async def tts_stream(req: TTSRequest):
+    model, text, prompt, prompt_text = checked(req)
+    out, stop = queue.Queue(), threading.Event()
+    threading.Thread(target=stream_worker, args=(model, text, prompt, prompt_text, req.speed, out, stop),
+                     daemon=True).start()
+    first = await anyio.to_thread.run_sync(out.get)  # errors before any audio become HTTP errors
+    if first is None or isinstance(first, Exception):
+        stop.set()
+        raise HTTPException(500, f'synthesis failed: {first}' if first is not None else 'model produced no audio')
+
+    async def body():
+        item = first
+        try:
+            while item is not None:
+                if isinstance(item, Exception):
+                    raise item  # cuts the response off: the client sees an incomplete stream
+                yield item
+                item = await anyio.to_thread.run_sync(out.get, abandon_on_cancel=True)
+        finally:
+            stop.set()  # done, or the client went away
+
+    return StreamingResponse(body(), media_type='application/octet-stream',
+                             headers={'X-Sample-Rate': str(model.sample_rate),
+                                      'X-Sample-Format': 's16le', 'X-Channels': '1'})
 
 
 if __name__ == '__main__':

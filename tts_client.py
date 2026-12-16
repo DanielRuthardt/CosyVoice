@@ -1,0 +1,104 @@
+"""tts_client.py - get speech from the TTS daemon and play it (stdlib only).
+
+Shared by speak.py (runs in .venv) and tts_mcp.py (runs in .venv-mcp). Audio travels as raw
+16-bit little-endian mono PCM: streamed by the daemon while it is generated (/tts/stream), or
+taken from a complete WAV (/tts) when the daemon cannot stream it, and piped into a player's
+stdin - playback starts with the first chunk and no temporary files are involved.
+
+Environment:
+    TTS_PORT     daemon port (default 50777)
+    TTS_PLAYER   playback command reading raw PCM from stdin; {rate} is replaced by the sample
+                 rate (default: pw-play --raw ..., else aplay -t raw ...)
+"""
+import contextlib
+import http.client
+import io
+import json
+import os
+import shlex
+import shutil
+import urllib.error
+import urllib.request
+import wave
+
+DAEMON_URL = 'http://127.0.0.1:{}'.format(os.environ.get('TTS_PORT', '50777'))
+
+
+class DaemonError(Exception):
+    """The daemon refused a request (the message includes its reason) or could not be reached."""
+
+
+def health(timeout=2):
+    """The daemon's /health JSON, or None when it is unreachable."""
+    try:
+        with urllib.request.urlopen(DAEMON_URL + '/health', timeout=timeout) as resp:
+            return json.load(resp)
+    except (OSError, ValueError):
+        return None
+
+
+def request(path, payload, timeout=1800):
+    """POST JSON to the daemon; returns the open response."""
+    req = urllib.request.Request(DAEMON_URL + path, data=json.dumps(payload).encode(),
+                                 headers={'Content-Type': 'application/json'})
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode('utf-8', 'replace')
+        try:
+            detail = json.loads(detail).get('detail', detail)
+        except (ValueError, AttributeError):
+            pass
+        raise DaemonError(f'The TTS daemon rejected the request (HTTP {e.code}): {detail}') from None
+    except OSError as e:
+        raise DaemonError(f'Cannot reach the TTS daemon: {e}') from None
+
+
+def open_speech(payload, info=None):
+    """Start synthesis of payload (text, speed, ...). Returns (reader, sample_rate); reader.read1()
+    yields raw PCM - while it is generated if the daemon streams (GPU daemons), else all at once.
+    Close the reader when done; closing it early tells the daemon to stop."""
+    info = info if info is not None else (health() or {})
+    if info.get('streaming') and info.get('cuda'):  # on a CPU daemon, streaming would stutter
+        resp = request('/tts/stream', payload)
+        return resp, int(resp.headers['X-Sample-Rate'])
+    with request('/tts', payload) as resp:
+        data = resp.read()
+    with wave.open(io.BytesIO(data)) as w:
+        return io.BytesIO(w.readframes(w.getnframes())), w.getframerate()
+
+
+def raw_player_command(rate):
+    """Command that plays raw 16-bit little-endian mono PCM at `rate` Hz from stdin, or None."""
+    custom = os.environ.get('TTS_PLAYER')
+    if custom:
+        return shlex.split(custom.replace('{rate}', str(rate)))
+    if shutil.which('pw-play'):
+        return [shutil.which('pw-play'), '--raw', f'--rate={rate}', '--channels=1', '--format=s16', '-']
+    if shutil.which('aplay'):
+        return [shutil.which('aplay'), '-q', '-t', 'raw', '-f', 'S16_LE', '-c', '1', '-r', str(rate), '-']
+    return None
+
+
+def pump(reader, player):
+    """Copy PCM from reader into the player's stdin as it arrives, then close stdin.
+
+    Returns (bytes copied, error): error is set if the daemon's stream broke off. A player that
+    went away (killed, or exited on its own) simply ends the copy.
+    """
+    copied = 0
+    try:
+        while True:
+            chunk = reader.read1(65536)
+            if not chunk:
+                return copied, None
+            player.stdin.write(chunk)
+            player.stdin.flush()
+            copied += len(chunk)
+    except (BrokenPipeError, ValueError):
+        return copied, None
+    except (http.client.HTTPException, OSError) as e:
+        return copied, e
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            player.stdin.close()
