@@ -18,8 +18,9 @@ REPL uses a temporary file for playback and removes it afterwards).
 Playback: pw-play, else aplay, fed raw PCM; $TTS_PLAYER overrides it (see tts_client.py).
 
 Options:
-    --prompt PATH       reference audio for voice cloning (default: asset/zero_shot_prompt.wav)
-    --prompt-text TXT   transcript of the reference audio (must match --prompt)
+    --prompt PATH       reference audio for voice cloning (default: the voices/ default,
+                        british_male; $TTS_VOICE picks another one - see voices/README.md)
+    --prompt-text TXT   transcript of that audio, with CosyVoice3's prefix (needed with --prompt)
     --speed FLOAT       speaking speed, default 1.0
     --out DIR           directory for saved WAVs (one-shot local runs; default: output/)
     --no-play           skip playback (local one-shot still saves a WAV)
@@ -56,9 +57,10 @@ sys.path.insert(0, REPO_DIR)
 import tts_client  # noqa: E402  (stdlib only; shared with tts_mcp.py)
 
 DEFAULT_MODEL = 'pretrained_models/Fun-CosyVoice3-0.5B'
-DEFAULT_PROMPT = 'asset/zero_shot_prompt.wav'
-# transcript of DEFAULT_PROMPT (Chinese female voice); CV3 speaks other languages with it too
-DEFAULT_PROMPT_TEXT = 'You are a helpful assistant.<|endofprompt|>希望你以后能够做的比我还好呦。'
+try:  # default voice: voices/<$TTS_VOICE or british_male> + its transcript
+    DEFAULT_PROMPT, DEFAULT_PROMPT_TEXT = tts_client.voice()
+except FileNotFoundError as e:
+    sys.exit(f'speak.py: {e}')
 
 
 def play_pcm(reader, rate):
@@ -122,10 +124,10 @@ def daemon_info():
 
 def daemon_speak(info, text, args):
     """Synthesize via the daemon, streaming the audio into the player (never saved)."""
-    payload = {'text': text, 'speed': args.speed}
-    if os.path.abspath(args.prompt) != os.path.abspath(DEFAULT_PROMPT):
-        payload['prompt_path'] = os.path.abspath(args.prompt)
-        payload['prompt_text'] = args.prompt_text
+    # always name the voice: the daemon's own default may differ ($TTS_VOICE at its start), and
+    # it caches prepared voices, so sending the default costs nothing
+    payload = {'text': text, 'speed': args.speed,
+               'prompt_path': os.path.abspath(args.prompt), 'prompt_text': args.prompt_text}
     t0 = time.time()
     reader, rate = tts_client.open_speech(payload, info)
     try:
@@ -189,7 +191,7 @@ def main():
     parser = argparse.ArgumentParser(description='CosyVoice TTS helper')
     parser.add_argument('text', nargs='*', help='text to speak (omit for interactive mode)')
     parser.add_argument('--prompt', default=DEFAULT_PROMPT)
-    parser.add_argument('--prompt-text', default=DEFAULT_PROMPT_TEXT)
+    parser.add_argument('--prompt-text', default=None)
     parser.add_argument('--speed', type=float, default=1.0)
     parser.add_argument('--out', default='output',
                         help='directory for saved WAVs (one-shot local runs only)')
@@ -205,6 +207,11 @@ def main():
 
     if not os.path.exists(args.prompt):
         sys.exit(f'prompt audio not found: {args.prompt}')
+    if args.prompt_text is None:
+        if os.path.abspath(args.prompt) != os.path.abspath(DEFAULT_PROMPT):
+            sys.exit('--prompt needs --prompt-text: the exact transcript of that audio, prefixed with '
+                     f'{tts_client.CV3_PROMPT_PREFIX!r} for CosyVoice3')
+        args.prompt_text = DEFAULT_PROMPT_TEXT
 
     stdin_mode = len(sys.argv) > 1 and sys.argv[1] == '-'
     interactive = not args.text and not stdin_mode

@@ -9,6 +9,7 @@ Environment:
     TTS_PORT     daemon port (default 50777)
     TTS_PLAYER   playback command reading raw PCM from stdin; {rate} is replaced by the sample
                  rate (default: pw-play --raw ..., else aplay -t raw ...)
+    TTS_VOICE    default voice, a name in voices/ (default british_male; see voices/README.md)
 """
 import contextlib
 import http.client
@@ -22,6 +23,21 @@ import urllib.request
 import wave
 
 DAEMON_URL = 'http://127.0.0.1:{}'.format(os.environ.get('TTS_PORT', '50777'))
+VOICES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'voices')
+DEFAULT_VOICE = os.environ.get('TTS_VOICE', 'british_male')
+CV3_PROMPT_PREFIX = 'You are a helpful assistant.<|endofprompt|>'
+
+
+def voice(name=DEFAULT_VOICE):
+    """(prompt audio path, CosyVoice3 prompt text) of voices/<name>.flac|.wav + <name>.txt."""
+    for ext in ('.flac', '.wav'):
+        audio = os.path.join(VOICES_DIR, name + ext)
+        if os.path.exists(audio):
+            break
+    else:
+        raise FileNotFoundError(f'no voice {name!r} in {VOICES_DIR} (expected {name}.flac or {name}.wav)')
+    with open(os.path.join(VOICES_DIR, name + '.txt'), encoding='utf-8') as f:
+        return audio, CV3_PROMPT_PREFIX + f.read().strip()
 
 
 class DaemonError(Exception):

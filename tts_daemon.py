@@ -3,7 +3,8 @@
 
 Managed via ./tts_daemon.sh (start|stop|status|restart|logs).
 Listens on 127.0.0.1 only; port from $TTS_PORT (default 50777), model from
-$TTS_MODEL (default pretrained_models/Fun-CosyVoice3-0.5B).
+$TTS_MODEL (default pretrained_models/Fun-CosyVoice3-0.5B), default voice from
+$TTS_VOICE (a name in voices/, default british_male).
 
     GET  /health      status, device, sample rate, streaming support
     POST /tts         {"text", "speed"?, "prompt_path"?, "prompt_text"?} -> complete WAV (16-bit PCM)
@@ -44,12 +45,13 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
+import tts_client  # stdlib only; knows the voices/ directory
+
 HOST = '127.0.0.1'
 PORT = int(os.environ.get('TTS_PORT', '50777'))
 MODEL_DIR = os.environ.get('TTS_MODEL', 'pretrained_models/Fun-CosyVoice3-0.5B')
-DEFAULT_PROMPT = 'asset/zero_shot_prompt.wav'
-# transcript of DEFAULT_PROMPT (Chinese female voice); CV3 speaks other languages with it too
-DEFAULT_PROMPT_TEXT = 'You are a helpful assistant.<|endofprompt|>希望你以后能够做的比我还好呦。'
+# default voice for requests without a prompt: voices/<$TTS_VOICE or british_male> (voices/README.md)
+DEFAULT_PROMPT, DEFAULT_PROMPT_TEXT = tts_client.voice()
 MAX_VOICES = 16  # prepared voices kept in memory (least recently used ones are dropped)
 
 app = FastAPI(title='CosyVoice TTS daemon')
