@@ -65,16 +65,24 @@ class CosyVoiceFrontEnd:
             self.text_frontend = 'ttsfrd'
             logging.info('use ttsfrd frontend')
         except:
-            try:
-                from wetext import Normalizer as ZhNormalizer
-                from wetext import Normalizer as EnNormalizer
-                self.zh_tn_model = ZhNormalizer(remove_erhua=False)
-                self.en_tn_model = EnNormalizer()
-                self.text_frontend = 'wetext'
-                logging.info('use wetext frontend')
-            except:
+            # local patch: wetext is opt-in (COSYVOICE_WETEXT=1). Each Normalizer() calls ModelScope's
+            # snapshot_download at model load, which took up to minutes where ModelScope refuses anonymous
+            # downloads (and then failed anyway); its rules cover English and Chinese only, and any
+            # non-Chinese text would get the English ones.
+            if os.environ.get('COSYVOICE_WETEXT') == '1':
+                try:
+                    from wetext import Normalizer as ZhNormalizer
+                    from wetext import Normalizer as EnNormalizer
+                    self.zh_tn_model = ZhNormalizer(remove_erhua=False)
+                    self.en_tn_model = EnNormalizer()
+                    self.text_frontend = 'wetext'
+                    logging.info('use wetext frontend')
+                except:
+                    self.text_frontend = ''
+                    logging.info('no frontend is avaliable')
+            else:
                 self.text_frontend = ''
-                logging.info('no frontend is avaliable')
+                logging.info('wetext frontend not enabled (COSYVOICE_WETEXT=1), no text normalisation tool')
 
 
     def _extract_text_token(self, text):

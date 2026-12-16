@@ -123,8 +123,8 @@ handshake and the stateless 2026-07-28 revision. Settings are environment variab
 | `TTS_MCP_MAX_CHARS` | `2000` | longest accepted text |
 | `TTS_MCP_PLAYER` | `pw-play`, else `aplay -q` | playback command (the WAV path is appended) |
 
-The first call after a reboot can take a few minutes: on top of the model load, the
-wetext frontend's ModelScope retries (see Known caveats) can delay the daemon start.
+The first call after a reboot waits while the daemon loads the model (10–20 s); the MCP
+server reports progress meanwhile.
 
 ### Using a different model
 
@@ -240,15 +240,14 @@ Notes:
 
 ## Known caveats
 
-- **wetext text-normalization frontend**: its FST files download from ModelScope, which
-  rate-limited/blocked this machine ("操作过于频繁" / auth errors). Synthesis still works —
-  Fun-CosyVoice3 normalizes numbers/symbols natively in the LLM. The frontend retries on
-  every startup; if you see `no frontend is avaliable` in logs, it will fix itself once
-  ModelScope unblocks (or run from a network that isn't blocked). Still the case on the
-  RTX 5060 machine ("Authentication token does not exist", partial downloads into
-  `~/.cache/modelscope/hub/pengzhendong/wetext`); the retries can stretch a daemon start
-  to ~2.5 min, close to the 3-minute wait in `tts_daemon.sh start` — if it reports
-  "not healthy", check `./tts_daemon.sh status` again a bit later.
+- **wetext text normalization is off** (patched in `cosyvoice/cli/frontend.py`; opt in with
+  `COSYVOICE_WETEXT=1`). It downloads its FST files from ModelScope at every model load, and
+  ModelScope refuses anonymous downloads from here ("Authentication token does not exist",
+  partial downloads in `~/.cache/modelscope/hub/pengzhendong/wetext`): each attempt cost
+  10–90 s of startup and then failed anyway. Its rules cover English and Chinese only, and
+  any non-Chinese text would get the English ones. Fun-CosyVoice3 does not need it: it
+  normalizes numbers/symbols in the LLM. Caveat that remains: for non-Chinese text the
+  frontend still spells out digits in English (`spell_out_number`, inflect) — German too.
 - **VRAM contention**: any other GPU process (e.g. LM Studio / llama-server) must be
   stopped before loading CosyVoice — weights alone need ~2.6GB.
 - If you ever OOM anyway: cast the rest of the LLM to half as well (`self.llm.half()` after
