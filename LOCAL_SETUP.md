@@ -207,6 +207,9 @@ Notes:
 
 ## Git
 
-Local compatibility patches are committed on `main` (commit `3a1c898`). Repo-local git
-identity is set to a placeholder (`Daniel <daniel@localhost>`) — change with:
+Local compatibility patches to upstream code are committed on `main`: `3a1c898` (fp16
+weight storage, ONNX Runtime provider checks, webui `--fp16`), `b59c86f` and `f9f3ba0`
+(audio I/O via soundfile for torchaudio >= 2.9). `git log --oneline origin/main..main`
+lists every local commit, including helper scripts and docs. Repo-local git identity is
+set to a placeholder (`Daniel <daniel@localhost>`) — change with:
 `git config user.name/user.email`.
