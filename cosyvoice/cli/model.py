@@ -75,6 +75,15 @@ class CosyVoiceModel:
             # store flow/hift weights in fp16 to fit low-VRAM GPUs (compute still runs under autocast)
             self.flow = self.flow.half()
             self.hift = self.hift.half()
+            # LLM: only nn.Linear weights to fp16. Autocast computes those matmuls in fp16 anyway, so the
+            # output is unchanged, but with fp32 weights it has to convert them during generation (~15%
+            # slower). Embeddings, norms and buffers (rotary inv_freq) stay fp32, as does a tied head.
+            tied = {id(m.weight) for m in self.llm.modules() if isinstance(m, torch.nn.Embedding)}
+            for m in self.llm.modules():
+                if isinstance(m, torch.nn.Linear) and id(m.weight) not in tied:
+                    m.weight.data = m.weight.data.half()
+                    if m.bias is not None:
+                        m.bias.data = m.bias.data.half()
 
     def load_jit(self, llm_text_encoder_model, llm_llm_model, flow_encoder_model):
         llm_text_encoder = torch.jit.load(llm_text_encoder_model, map_location=self.device)

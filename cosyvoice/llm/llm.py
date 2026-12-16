@@ -241,15 +241,17 @@ class Qwen2Encoder(torch.nn.Module):
 
     def forward_one_step(self, xs, masks, cache=None):
         input_masks = masks[:, -1, :]
-        outs = self.model(
+        # local patch: run the decoder stack (Qwen2Model) only. The CausalLM wrapper also computed logits
+        # over the 151,936-token text vocabulary for every generated speech token, which were never used;
+        # last_hidden_state is the same tensor as hidden_states[-1].
+        outs = self.model.model(
             inputs_embeds=xs,
             attention_mask=input_masks,
-            output_hidden_states=True,
             return_dict=True,
             use_cache=True,
             past_key_values=cache,
         )
-        xs = outs.hidden_states[-1]
+        xs = outs.last_hidden_state
         new_cache = outs.past_key_values
         return xs, new_cache
 

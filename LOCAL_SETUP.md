@@ -25,8 +25,15 @@ The Environment section below describes the original P600 venv.
 ## Running (4GB VRAM requires fp16)
 
 Always pass `--fp16` (webui) or `fp16=True` (Python API). This enables AMP autocast
-**and** stores flow/hift weights in half precision (patched in `cosyvoice/cli/model.py`),
-bringing usage to ~2.8–3.4GB of 4GB. Without it you get CUDA OOM during synthesis.
+**and** stores flow/hift weights, plus the LLM's linear layers, in half precision (patched
+in `cosyvoice/cli/model.py`), bringing usage to ~2.8–3.4GB of 4GB. Without it you get CUDA
+OOM during synthesis.
+
+LLM decoding is also patched for speed without changing its output (same speech tokens for
+the same seed, checked): it runs only the decoder stack instead of also computing the unused
+text-vocabulary head (`cosyvoice/llm/llm.py`), keeps the linear weights in fp16 so autocast
+need not convert them, and samples without a GPU sync per candidate
+(`cosyvoice/utils/common.py`). On the RTX 5060: 11.8 → 6.8 ms per generated speech token.
 
 Recommended allocator setting (reduces fragmentation):
 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`
@@ -244,8 +251,9 @@ Notes:
   "not healthy", check `./tts_daemon.sh status` again a bit later.
 - **VRAM contention**: any other GPU process (e.g. LM Studio / llama-server) must be
   stopped before loading CosyVoice — weights alone need ~2.6GB.
-- If you ever OOM anyway: also cast the LLM to half (`self.llm.half()` after load in
-  `cosyvoice/cli/model.py`) or offload flow/hift to CPU (slower).
+- If you ever OOM anyway: cast the rest of the LLM to half as well (`self.llm.half()` after
+  load in `cosyvoice/cli/model.py`; its linear layers already are) or offload flow/hift to
+  CPU (slower).
 
 ## Git
 
