@@ -60,6 +60,10 @@ detaches the daemon into its own session, so it outlives the terminal or agent t
 started it; `start --no-wait` returns right after launching. The MCP server below starts
 it that way.
 
+Voices (prompt audio + transcript) are analysed once and then cached, the default one at
+startup; a short warm-up synthesis at startup takes the one-time CUDA warm-up (~2 s), so
+even the first request is fast.
+
 ### Speech helper (`speak.py`) — recommended for everyday use
 
 Simple CLI that synthesizes text and plays it back (uses `pw-play`/`aplay`):
