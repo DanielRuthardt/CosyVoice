@@ -13,11 +13,15 @@ Chinese voice: `--prompt asset/zero_shot_prompt.wav --prompt-text
 
 | Voice | Speaker | Source |
 |---|---|---|
-| `british_male` | male, 23, Southern England | VCTK 0.92 speaker p232, utterance 006 (mic2, silence-trimmed), gain −0.4 dB to a −17.5 dBFS speech level |
+| `british_male` | male, 23, Southern England | VCTK 0.92 speaker p232, utterance 006 (mic2, silence-trimmed), gain −0.4 dB to a −17.5 dBFS speech level; cut from first to last word (35 dB below the loudest 10 ms) with 20 ms fades and framed by 0.3 s of digital silence |
+
+Why the digital silence: the corpus file keeps ~0.65 s of room noise before the first word, and the model
+copied that habit - short replies started with ~0.56 s of quiet on average, against ~0.23 s with the
+framed clip (median of 5 runs each; the upstream Chinese prompt is framed the same way).
 
 To add a voice: pick a quiet recording without music or reverb (the model copies background
-noise too), cut 3–10 s of continuous speech, keep its level around −18 dBFS, and write the
-transcript word for word.
+noise too), cut 3–10 s of continuous speech, keep its level around −18 dBFS, frame it with
+~0.3 s of digital silence, and write the transcript word for word.
 
 ## Attribution
 
