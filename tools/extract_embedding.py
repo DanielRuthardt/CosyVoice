@@ -15,6 +15,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import onnxruntime
+import soundfile
 import torch
 import torchaudio
 import torchaudio.compliance.kaldi as kaldi
@@ -22,7 +23,9 @@ from tqdm import tqdm
 
 
 def single_job(utt):
-    audio, sample_rate = torchaudio.load(utt2wav[utt])
+    # read via soundfile directly: torchaudio>=2.9 load() needs TorchCodec/FFmpeg. float32, (channels, frames) as before
+    audio, sample_rate = soundfile.read(utt2wav[utt], dtype='float32', always_2d=True)
+    audio = torch.from_numpy(audio.T)
     if sample_rate != 16000:
         audio = torchaudio.transforms.Resample(orig_freq=sample_rate, new_freq=16000)(audio)
     feat = kaldi.fbank(audio,

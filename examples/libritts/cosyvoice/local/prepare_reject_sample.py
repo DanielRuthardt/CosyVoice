@@ -3,7 +3,7 @@ import logging
 import os
 from tqdm import tqdm
 import torch
-import torchaudio
+import soundfile
 from cosyvoice.cli.cosyvoice import CosyVoice2
 from cosyvoice.utils.file_utils import load_wav
 
@@ -34,7 +34,8 @@ def main():
             for _, j in enumerate(cosyvoice.inference_zero_shot(utt2text[utt], utt2text[utt], prompt_speech_16k, stream=False, text_frontend=False)):
                 speech_list.append(j['tts_speech'])
             negative_wav = os.path.abspath('{}/wav/{}'.format(args.des_dir, os.path.basename(wav)))
-            torchaudio.save(negative_wav, torch.concat(speech_list, dim=1), cosyvoice.sample_rate, backend='soundfile')
+            # soundfile directly (torchaudio>=2.9 save() needs TorchCodec/FFmpeg); FLOAT keeps the 32-bit float WAV it wrote
+            soundfile.write(negative_wav, torch.concat(speech_list, dim=1).numpy().T, cosyvoice.sample_rate, subtype='FLOAT')
             f.write('{} {}\n'.format(utt, negative_wav))
 
 

@@ -18,6 +18,7 @@ import pyarrow.parquet as pq
 from io import BytesIO
 import numpy as np
 import whisper
+import soundfile
 import torch
 import torchaudio
 from torch.nn.utils.rnn import pad_sequence
@@ -81,8 +82,9 @@ def filter(data,
             Iterable[{key, wav, label, sample_rate}]
     """
     for sample in data:
-        sample['speech'], sample['sample_rate'] = torchaudio.load(BytesIO(sample['audio_data']))
-        sample['speech'] = sample['speech'].mean(dim=0, keepdim=True)
+        # decode via soundfile directly: torchaudio>=2.9 load() needs TorchCodec/FFmpeg. float32, (channels, frames) as before
+        speech, sample['sample_rate'] = soundfile.read(BytesIO(sample['audio_data']), dtype='float32', always_2d=True)
+        sample['speech'] = torch.from_numpy(speech.T).mean(dim=0, keepdim=True)
         del sample['audio_data']
         # sample['wav'] is torch.Tensor, we have 100 frames every second
         num_frames = sample['speech'].size(1) / sample['sample_rate'] * 100

@@ -15,6 +15,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
+import soundfile
 import torch
 from tqdm import tqdm
 import onnxruntime
@@ -24,7 +25,9 @@ import whisper
 
 
 def single_job(utt):
-    audio, sample_rate = torchaudio.load(utt2wav[utt], backend='soundfile')
+    # read via soundfile directly: torchaudio>=2.9 ignores backend='soundfile' and needs TorchCodec/FFmpeg
+    audio, sample_rate = soundfile.read(utt2wav[utt], dtype='float32', always_2d=True)
+    audio = torch.from_numpy(audio.T)
     if sample_rate != 16000:
         audio = torchaudio.transforms.Resample(orig_freq=sample_rate, new_freq=16000)(audio)
     # Convert audio to mono

@@ -119,10 +119,11 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True .venv/bin/python webui.py \
 ### Python API
 
 ```python
+import soundfile
 from cosyvoice.cli.cosyvoice import AutoModel
 m = AutoModel(model_dir='pretrained_models/Fun-CosyVoice3-0.5B', fp16=True)
 for i, b in enumerate(m.inference_zero_shot('你好，世界！', 'You are a helpful assistant.<|endofprompt|>希望你以后能够做的比我还好呦。', './asset/zero_shot_prompt.wav')):
-    import torchaudio; torchaudio.save(f'out_{i}.wav', b['tts_speech'], m.sample_rate)
+    soundfile.write(f'out_{i}.wav', b['tts_speech'].numpy().T, m.sample_rate)  # 16-bit PCM WAV
 ```
 
 Verified: 10.6s of audio synthesized, RTF ~7.6 on first run (Pascal is slow; expect
@@ -174,9 +175,11 @@ the earlier manual recipe):
 Notes:
 - torchaudio >= 2.9 routes `load()`/`save()` through TorchCodec (needs FFmpeg) and removed
   `info()`. The local workflow reads/writes audio with `soundfile` instead (patched:
-  `load_wav` in `cosyvoice/utils/file_utils.py`, `speak.py`, `webui.py`). Upstream scripts
-  that still call `torchaudio.save` (`example.py`, `runtime/python/*/client.py`) need the
-  same change before they work with torch 2.11.
+  `load_wav` in `cosyvoice/utils/file_utils.py`, `speak.py`, `webui.py`, the Python API
+  example above, and the training data path: `cosyvoice/dataset/processor.py`,
+  `tools/extract_*.py`, the LibriTTS recipe's `local/prepare_reject_sample.py`). Upstream
+  scripts that still call `torchaudio.save` (`example.py`, `runtime/python/*/client.py`)
+  need the same change before they work with torch 2.11.
 - `weights_only=True` is already used in every inference `torch.load` (PyTorch >= 2.6
   flipped that default). Training scripts (`cosyvoice/bin/`) still use the old style.
 - On 8GB+ cards the fp16 weight compression is optional; `speak.py`/the daemon
