@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""tts_mcp.py - MCP server that lets agents speak through the shared CosyVoice TTS daemon.
+
+Tools:
+    speak               synthesize text and play it on this machine's speakers
+                        (returns when playback has finished)
+    synthesize_to_file  synthesize text into a new WAV file without playing it
+
+Every MCP client session starts its own copy of this small stdio server (no torch, starts in
+well under a second); all copies share one keep-warm daemon (tts_daemon.py on
+127.0.0.1:$TTS_PORT). If no daemon is running, the first tool call starts one through
+`tts_daemon.sh start --no-wait` - serialised by a lock, detached so it outlives the agent -
+and reports progress while the model loads. Later calls, from any agent, reuse it;
+`./tts_daemon.sh stop` frees the VRAM again. Playback is serialised across all agents, so
+they never talk over each other.
+
+Runs in its own venv (.venv-mcp, built by local_setup.sh): the MCP SDK needs newer
+pydantic/uvicorn than the pinned TTS stack in .venv. It re-execs itself there, so register
+the absolute path of this file as a stdio server command, e.g.
+    opencode mcp add tts --global -- /path/to/CosyVoice/tts_mcp.py
+    claude mcp add --scope user tts -- /path/to/CosyVoice/tts_mcp.py
+
+Environment (set in the MCP client config):
+    TTS_MCP_AUTOSTART      lazy (default): start the daemon on the first tool call
+                           eager: start it as soon as this server launches
+                           off: never start it; tools fail until `./tts_daemon.sh start`
+    TTS_MCP_START_TIMEOUT  seconds a tool call waits for a loading daemon (default 300)
+    TTS_MCP_MAX_CHARS      longest accepted text (default 2000)
+    TTS_MCP_PLAYER         playback command; the WAV path is appended
+                           (default: pw-play, else aplay -q)
+    TTS_PORT, TTS_MODEL    as for the daemon (see tts_daemon.py)
+"""
+import os
+import sys
+
+REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+VENV_DIR = os.path.join(REPO_DIR, '.venv-mcp')
+
+# re-exec inside .venv-mcp (sys.prefix is the venv directory only when running from it)
+if os.path.realpath(sys.prefix) != os.path.realpath(VENV_DIR):
+    _venv_python = os.path.join(VENV_DIR, 'bin', 'python')
+    if not os.path.exists(_venv_python):
+        sys.exit(f'tts_mcp.py: {_venv_python} is missing - run ./local_setup.sh first')
+    os.execv(_venv_python, [_venv_python, os.path.abspath(__file__)] + sys.argv[1:])
+
+import contextlib
+import fcntl
+import glob
+import io
+import json
+import logging
+import shlex
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import wave
+from datetime import datetime
+from typing import Annotated
+
+import anyio
+from pydantic import Field
+
+from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+
+BASE_URL = 'http://127.0.0.1:{}'.format(os.environ.get('TTS_PORT', '50777'))
+DAEMON_SH = os.path.join(REPO_DIR, 'tts_daemon.sh')
+RUN_DIR = os.path.join(REPO_DIR, '.daemon')
+PID_FILE = os.path.join(RUN_DIR, 'tts_daemon.pid')
+LOG_FILE = os.path.join(RUN_DIR, 'tts_daemon.log')
+PLAYBACK_LOCK = os.path.join(RUN_DIR, 'playback.lock')
+OUTPUT_DIR = os.path.join(REPO_DIR, 'output')
+
+AUTOSTART = os.environ.get('TTS_MCP_AUTOSTART', 'lazy')
+START_TIMEOUT = float(os.environ.get('TTS_MCP_START_TIMEOUT', '300'))
+MAX_CHARS = int(os.environ.get('TTS_MCP_MAX_CHARS', '2000'))
+if AUTOSTART not in ('lazy', 'eager', 'off'):
+    sys.exit(f'tts_mcp.py: TTS_MCP_AUTOSTART must be lazy, eager or off, not {AUTOSTART!r}')
+
+log = logging.getLogger('tts_mcp')
+
+
+# ---------- daemon access (blocking; called from worker threads) ----------
+
+def daemon_ready():
+    try:
+        with urllib.request.urlopen(BASE_URL + '/health', timeout=2) as resp:
+            return json.load(resp).get('status') == 'ok'
+    except (OSError, ValueError):
+        return False
+
+
+def daemon_alive():
+    """The pid-file process exists and is tts_daemon.py (it may still be loading)."""
+    try:
+        with open(PID_FILE) as f:
+            pid = int(f.read().strip())
+        with open(f'/proc/{pid}/cmdline', 'rb') as f:
+            return b'tts_daemon.py' in f.read()
+    except (OSError, ValueError):
+        return False
+
+
+def start_daemon():
+    """Launch the daemon unless it runs (locked and detached by tts_daemon.sh); no waiting."""
+    proc = subprocess.run([DAEMON_SH, 'start', '--no-wait'], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+    if proc.returncode != 0:
+        raise ToolError(f'Could not start the TTS daemon: {proc.stdout.strip()}')
+    log.info('tts_daemon.sh start: %s', proc.stdout.strip())
+
+
+def daemon_log_tail(lines=15):
+    try:
+        with open(LOG_FILE, 'rb') as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 16384))
+            return '\n'.join(f.read().decode('utf-8', 'replace').splitlines()[-lines:])
+    except OSError:
+        return '(no daemon log found)'
+
+
+def synthesize(text, speed):
+    """POST /tts; returns the WAV bytes (mono 16-bit PCM)."""
+    req = urllib.request.Request(BASE_URL + '/tts', data=json.dumps({'text': text, 'speed': speed}).encode(),
+                                 headers={'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=1800) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode('utf-8', 'replace')
+        try:
+            detail = json.loads(detail).get('detail', detail)
+        except (ValueError, AttributeError):
+            pass
+        raise ToolError(f'The TTS daemon rejected the request (HTTP {e.code}): {detail}') from None
+    except OSError as e:
+        raise ToolError(f'Lost the connection to the TTS daemon during synthesis: {e}') from None
+
+
+def wav_info(data):
+    """(seconds, sample rate) of a WAV in memory."""
+    with wave.open(io.BytesIO(data)) as w:
+        return w.getnframes() / w.getframerate(), w.getframerate()
+
+
+async def ensure_daemon(ctx):
+    """Make sure a healthy daemon is running. Returns None if it already was, else a note."""
+    if await anyio.to_thread.run_sync(daemon_ready):
+        return None
+    if AUTOSTART == 'off':
+        raise ToolError('The TTS daemon is not running and TTS_MCP_AUTOSTART=off; '
+                        f'start it with: {DAEMON_SH} start')
+    t0 = time.monotonic()
+    await anyio.to_thread.run_sync(start_daemon)
+    while not await anyio.to_thread.run_sync(daemon_ready):
+        elapsed = time.monotonic() - t0
+        if not await anyio.to_thread.run_sync(daemon_alive):
+            raise ToolError('The TTS daemon exited while loading the model. Last log lines:\n'
+                            + daemon_log_tail())
+        if elapsed > START_TIMEOUT:
+            raise ToolError(f'The TTS model is still loading after {elapsed:.0f}s; the daemon keeps '
+                            'loading in the background - try again in a minute.')
+        await ctx.report_progress(elapsed, message=f'Loading the TTS model ({elapsed:.0f}s)...')
+        await anyio.sleep(1)
+    return (f'(The shared TTS daemon was not running; waited {time.monotonic() - t0:.0f}s for the model '
+            'to load. It stays loaded for later calls.)')
+
+
+# ---------- playback ----------
+
+SETPRIV = shutil.which('setpriv')
+TEMP_PREFIX = 'tts_mcp_'
+active_wavs = set()  # temporary playback files that exist right now
+
+
+def remove_wavs_on_sigterm(signum, frame):
+    # Python's default SIGTERM exit skips `finally`; the player itself stops via --pdeathsig
+    for path in list(active_wavs):
+        with contextlib.suppress(OSError):
+            os.remove(path)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+def sweep_stale_wavs(max_age=3600):
+    """Remove playback files left behind by a server that was SIGKILLed mid-playback."""
+    for path in glob.glob(os.path.join(tempfile.gettempdir(), TEMP_PREFIX + '*.wav')):
+        with contextlib.suppress(OSError):
+            if time.time() - os.path.getmtime(path) > max_age:
+                os.remove(path)
+
+
+def player_env():
+    """Some MCP clients start servers with a minimal environment; PipeWire/PulseAudio clients
+    need XDG_RUNTIME_DIR to find the sound server."""
+    env = dict(os.environ)
+    runtime_dir = f'/run/user/{os.getuid()}'
+    if 'XDG_RUNTIME_DIR' not in env and os.path.isdir(runtime_dir):
+        env['XDG_RUNTIME_DIR'] = runtime_dir
+    return env
+
+
+def player_command():
+    custom = os.environ.get('TTS_MCP_PLAYER')
+    if custom:
+        return shlex.split(custom)
+    for name, extra in (('pw-play', []), ('aplay', ['-q'])):
+        path = shutil.which(name)
+        if path:
+            return [path] + extra
+    return None
+
+
+@contextlib.asynccontextmanager
+async def playback_turn():
+    """Cross-process lock: agents speaking at the same time take turns instead of overlapping."""
+    os.makedirs(RUN_DIR, exist_ok=True)
+    fd = os.open(PLAYBACK_LOCK, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await anyio.sleep(0.2)
+        yield
+    finally:
+        os.close(fd)  # releases the lock
+
+
+async def play(path):
+    cmd = player_command()
+    if cmd is None:
+        raise ToolError('No audio player found (tried pw-play and aplay); set TTS_MCP_PLAYER, '
+                        'or use synthesize_to_file instead.')
+    # --pdeathsig: the player stops even if this server is killed without a chance to clean up
+    run = ([SETPRIV, '--pdeathsig', 'TERM', '--'] if SETPRIV else []) + cmd + [path]
+    async with playback_turn():
+        with tempfile.TemporaryFile() as errors:
+            proc = await anyio.open_process(run, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                            stderr=errors, env=player_env())
+            try:
+                await proc.wait()
+            except BaseException:  # call cancelled or client gone: stop the audio right away
+                proc.kill()
+                with anyio.CancelScope(shield=True):
+                    await proc.wait()
+                raise
+            if proc.returncode != 0:
+                errors.seek(0)
+                raise ToolError(f'Audio playback failed ({shlex.join(cmd)} exited with {proc.returncode}): '
+                                + errors.read().decode('utf-8', 'replace').strip()[-500:])
+
+
+# ---------- MCP server ----------
+
+mcp = MCPServer(
+    'cosyvoice-tts',
+    version='1.0',
+    instructions=(
+        "Text-to-speech on the user's own computer (local CosyVoice model). speak() says text out "
+        'loud and returns once it has been played; synthesize_to_file() writes a WAV file instead. '
+        'Write spoken text as plain sentences - no markdown, code, URLs or long lists. The first '
+        'call can take a few minutes while the shared model loads; later calls from any agent are quick.'),
+)
+
+Text = Annotated[str, Field(
+    min_length=1, max_length=MAX_CHARS,
+    description=(f'What to say, as plain text (at most {MAX_CHARS} characters). Chinese, English, '
+                 'Japanese, Korean, German, Spanish, French, Italian or Russian.'))]
+Speed = Annotated[float, Field(ge=0.5, le=2.0, description='Speaking rate; 1.0 is normal.')]
+
+
+def clean(text):
+    text = text.strip()
+    if not text:
+        raise ToolError('Nothing to say: the text is empty.')
+    return text
+
+
+@mcp.tool(title='Speak aloud', annotations=ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False))
+async def speak(ctx: Context, text: Text, speed: Speed = 1.0) -> str:
+    """Say something out loud on the user's computer; returns when it has been played.
+
+    Speech from several agents is queued, so it never overlaps.
+    """
+    text = clean(text)
+    note = await ensure_daemon(ctx)
+    t0 = time.monotonic()
+    wav = await anyio.to_thread.run_sync(synthesize, text, speed, abandon_on_cancel=True)
+    synthesis = time.monotonic() - t0
+    fd, path = tempfile.mkstemp(prefix=TEMP_PREFIX, suffix='.wav')
+    active_wavs.add(path)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(wav)
+        await play(path)
+    finally:
+        active_wavs.discard(path)
+        os.remove(path)
+    seconds, _ = wav_info(wav)
+    return ' '.join(filter(None, [f'Spoke {seconds:.1f}s of audio (synthesis took {synthesis:.1f}s).', note]))
+
+
+@mcp.tool(title='Synthesize speech to a WAV file', annotations=ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False))
+async def synthesize_to_file(
+        ctx: Context,
+        text: Text,
+        path: Annotated[str | None, Field(description=(
+            'Absolute path of the .wav file to create; its directory must exist and the file must '
+            'not. Default: a new file in the output/ directory of the CosyVoice checkout.'))] = None,
+        speed: Speed = 1.0) -> str:
+    """Synthesize speech into a new WAV file (mono 16-bit PCM) without playing it."""
+    text = clean(text)
+    if path is None:
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        path = os.path.join(OUTPUT_DIR, datetime.now().strftime('mcp_%Y%m%d_%H%M%S_%f.wav'))
+    else:
+        path = os.path.expanduser(path)
+        if not os.path.isabs(path):
+            raise ToolError(f'path must be absolute, got {path!r}.')
+        if not path.lower().endswith('.wav'):
+            raise ToolError(f'path must end in .wav, got {path!r}.')
+        if not os.path.isdir(os.path.dirname(path)):
+            raise ToolError(f'Directory does not exist: {os.path.dirname(path)}')
+        if os.path.lexists(path):
+            raise ToolError(f'{path} already exists; choose a new file name.')
+    note = await ensure_daemon(ctx)
+    t0 = time.monotonic()
+    wav = await anyio.to_thread.run_sync(synthesize, text, speed, abandon_on_cancel=True)
+    synthesis = time.monotonic() - t0
+    try:
+        with open(path, 'xb') as f:  # exclusive create: never overwrites, even in a race
+            f.write(wav)
+    except OSError as e:
+        raise ToolError(f'Could not write {path}: {e}') from None
+    seconds, rate = wav_info(wav)
+    return ' '.join(filter(None, [
+        f'Wrote {path} ({seconds:.1f}s, {rate / 1000:g} kHz mono 16-bit PCM; synthesis took {synthesis:.1f}s).',
+        note]))
+
+
+def eager_start():
+    try:
+        if not daemon_ready():
+            start_daemon()
+    except Exception as e:  # never take the MCP server down over this; tool calls retry
+        log.warning('eager daemon start failed: %s', e)
+
+
+if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, remove_wavs_on_sigterm)
+    sweep_stale_wavs()
+    if AUTOSTART == 'eager':
+        threading.Thread(target=eager_start, daemon=True).start()
+    mcp.run()  # stdio

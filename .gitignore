@@ -52,6 +52,7 @@ pretrained_models/*
 *.tar
 # Local virtualenv
 .venv/
+.venv-mcp/
 
 # TTS helper output
 output/

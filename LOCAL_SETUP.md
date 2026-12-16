@@ -50,7 +50,8 @@ should run at a time (daemon OR webui) — 4GB VRAM fits exactly one.
 
 `start` is safe to run concurrently (a lock lets only one caller launch the model) and
 detaches the daemon into its own session, so it outlives the terminal or agent that
-started it; `start --no-wait` returns right after launching.
+started it; `start --no-wait` returns right after launching. The MCP server below starts
+it that way.
 
 ### Speech helper (`speak.py`) — recommended for everyday use
 
@@ -80,6 +81,43 @@ specific GPU: `CUDA_VISIBLE_DEVICES=1 ./tts_daemon.sh start`.
 Backend note: this stack is CUDA-only for GPU work (PyTorch's Vulkan backend was
 unmaintained and never covered CosyVoice's ops; ONNX Runtime has no official
 Vulkan EP). CPU always works as a fallback.
+
+### MCP server for agents (`tts_mcp.py`)
+
+Gives MCP clients (OpenCode, Claude Code, ...) text-to-speech through the daemon: tool
+`speak` says text out loud and returns once it has been played; `synthesize_to_file`
+writes a WAV instead (default: `output/mcp_*.wav`). Every agent session runs its own
+small copy of the server (stdio, no torch), and all copies share the one daemon:
+
+- No daemon running? The first tool call starts it (`tts_daemon.sh start --no-wait`, so
+  concurrent agents still load only one model) and reports progress while the model loads.
+- The daemon stays loaded after the agent exits; later calls from any agent reuse it.
+  `./tts_daemon.sh stop` frees the VRAM.
+- Speech from several agents is queued, never overlapping. Interrupting a call, or
+  quitting the agent, stops its playback.
+
+Register it once per client, as a stdio server with the absolute path (run from the repo):
+
+```sh
+opencode mcp add tts --global -- "$PWD/tts_mcp.py"
+claude mcp add --scope user tts -- "$PWD/tts_mcp.py"
+```
+
+It runs in its own venv, `.venv-mcp` (official MCP Python SDK, `mcp==2.3.0`, built by
+`./local_setup.sh`): the SDK needs newer pydantic/uvicorn than requirements.txt pins for
+the TTS stack. `tts_mcp.py` re-execs itself there and speaks both the classic MCP
+handshake and the stateless 2026-07-28 revision. Settings are environment variables
+(`--env K=V` for `opencode mcp add`, `-e K=V` for `claude mcp add`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TTS_MCP_AUTOSTART` | `lazy` | `lazy`: start the daemon on first use; `eager`: as soon as an agent session starts; `off`: never |
+| `TTS_MCP_START_TIMEOUT` | `300` | seconds a call waits for the model to load |
+| `TTS_MCP_MAX_CHARS` | `2000` | longest accepted text |
+| `TTS_MCP_PLAYER` | `pw-play`, else `aplay -q` | playback command (the WAV path is appended) |
+
+The first call after a reboot can take a few minutes: on top of the model load, the
+wetext frontend's ModelScope retries (see Known caveats) can delay the daemon start.
 
 ### Using a different model
 
@@ -142,7 +180,7 @@ weights) carries over. On the new machine (needs NVIDIA driver >= 570 for Blackw
 ```sh
 # 1. Copy the repo from the old machine (or git clone --recursive if you have a remote).
 #    Exclude the venv and runtime dirs:
-rsync -a --exclude .venv --exclude .daemon --exclude output \
+rsync -a --exclude .venv --exclude .venv-mcp --exclude .daemon --exclude output \
     <old-machine>:~/Projects/CosyVoice/ ~/Projects/CosyVoice/
 cd ~/Projects/CosyVoice
 
