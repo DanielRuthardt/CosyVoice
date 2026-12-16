@@ -18,8 +18,9 @@ REPL uses a temporary file for playback and removes it afterwards).
 Playback: pw-play, else aplay, fed raw PCM; $TTS_PLAYER overrides it (see tts_client.py).
 
 Options:
-    --prompt PATH       reference audio for voice cloning (default: the voices/ default,
-                        british_male; $TTS_VOICE picks another one - see voices/README.md)
+    --prompt PATH       reference audio for voice cloning (default: a voice from voices/ chosen
+                        by language - German text austrian_male, else british_male; see
+                        voices/README.md for $TTS_VOICE / $TTS_VOICE_DE)
     --prompt-text TXT   transcript of that audio, with CosyVoice3's prefix (needed with --prompt)
     --speed FLOAT       speaking speed, default 1.0
     --out DIR           directory for saved WAVs (one-shot local runs; default: output/)
@@ -57,10 +58,11 @@ sys.path.insert(0, REPO_DIR)
 import tts_client  # noqa: E402  (stdlib only; shared with tts_mcp.py)
 
 DEFAULT_MODEL = 'pretrained_models/Fun-CosyVoice3-0.5B'
-try:  # default voice: voices/<$TTS_VOICE or british_male> + its transcript
-    DEFAULT_PROMPT, DEFAULT_PROMPT_TEXT = tts_client.voice()
-except FileNotFoundError as e:
-    sys.exit(f'speak.py: {e}')
+
+
+def voice_of(text, args):
+    """(prompt audio, prompt text) for this text: --prompt if given, else the voice for its language."""
+    return (args.prompt, args.prompt_text) if args.prompt else tts_client.voice_for_text(text)
 
 
 def play_pcm(reader, rate):
@@ -124,10 +126,11 @@ def daemon_info():
 
 def daemon_speak(info, text, args):
     """Synthesize via the daemon, streaming the audio into the player (never saved)."""
-    # always name the voice: the daemon's own default may differ ($TTS_VOICE at its start), and
-    # it caches prepared voices, so sending the default costs nothing
+    # always name the voice: the daemon's own defaults may differ (its environment at startup),
+    # and it caches prepared voices, so sending them costs nothing
+    prompt, prompt_text = voice_of(text, args)
     payload = {'text': text, 'speed': args.speed,
-               'prompt_path': os.path.abspath(args.prompt), 'prompt_text': args.prompt_text}
+               'prompt_path': os.path.abspath(prompt), 'prompt_text': prompt_text}
     t0 = time.time()
     reader, rate = tts_client.open_speech(payload, info)
     try:
@@ -158,7 +161,8 @@ def local_speak(model, text, args, save):
     import torch
     t0 = time.time()
     speech = None
-    for batch in model.inference_zero_shot(text, args.prompt_text, args.prompt,
+    prompt, prompt_text = voice_of(text, args)
+    for batch in model.inference_zero_shot(text, prompt_text, prompt,
                                            stream=False, speed=args.speed):
         # multi-sentence input yields one chunk per sentence - concatenate them all
         speech = batch['tts_speech'] if speech is None else torch.cat([speech, batch['tts_speech']], dim=1)
@@ -190,7 +194,7 @@ def speak_once(text, args, info, model, save):
 def main():
     parser = argparse.ArgumentParser(description='CosyVoice TTS helper')
     parser.add_argument('text', nargs='*', help='text to speak (omit for interactive mode)')
-    parser.add_argument('--prompt', default=DEFAULT_PROMPT)
+    parser.add_argument('--prompt', default=None)
     parser.add_argument('--prompt-text', default=None)
     parser.add_argument('--speed', type=float, default=1.0)
     parser.add_argument('--out', default='output',
@@ -205,13 +209,21 @@ def main():
     parser.add_argument('--no-daemon', action='store_true', help='ignore the TTS daemon, load model locally')
     args = parser.parse_args()
 
-    if not os.path.exists(args.prompt):
-        sys.exit(f'prompt audio not found: {args.prompt}')
-    if args.prompt_text is None:
-        if os.path.abspath(args.prompt) != os.path.abspath(DEFAULT_PROMPT):
+    if args.prompt:
+        if not os.path.exists(args.prompt):
+            sys.exit(f'prompt audio not found: {args.prompt}')
+        if not args.prompt_text:
             sys.exit('--prompt needs --prompt-text: the exact transcript of that audio, prefixed with '
                      f'{tts_client.CV3_PROMPT_PREFIX!r} for CosyVoice3')
-        args.prompt_text = DEFAULT_PROMPT_TEXT
+    elif args.prompt_text:
+        sys.exit('--prompt-text only goes with --prompt')
+    else:
+        try:  # the voices chosen by language must exist
+            tts_client.voice(tts_client.DEFAULT_VOICE)
+            if tts_client.GERMAN_VOICE:
+                tts_client.voice(tts_client.GERMAN_VOICE)
+        except FileNotFoundError as e:
+            sys.exit(f'speak.py: {e}')
 
     stdin_mode = len(sys.argv) > 1 and sys.argv[1] == '-'
     interactive = not args.text and not stdin_mode

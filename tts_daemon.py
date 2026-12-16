@@ -3,8 +3,9 @@
 
 Managed via ./tts_daemon.sh (start|stop|status|restart|logs).
 Listens on 127.0.0.1 only; port from $TTS_PORT (default 50777), model from
-$TTS_MODEL (default pretrained_models/Fun-CosyVoice3-0.5B), default voice from
-$TTS_VOICE (a name in voices/, default british_male).
+$TTS_MODEL (default pretrained_models/Fun-CosyVoice3-0.5B). Requests without a
+voice get one by language: German text $TTS_VOICE_DE (default austrian_male),
+anything else $TTS_VOICE (default british_male) - names in voices/.
 
     GET  /health      status, device, sample rate, streaming support
     POST /tts         {"text", "speed"?, "prompt_path"?, "prompt_text"?} -> complete WAV (16-bit PCM)
@@ -50,8 +51,10 @@ import tts_client  # stdlib only; knows the voices/ directory
 HOST = '127.0.0.1'
 PORT = int(os.environ.get('TTS_PORT', '50777'))
 MODEL_DIR = os.environ.get('TTS_MODEL', 'pretrained_models/Fun-CosyVoice3-0.5B')
-# default voice for requests without a prompt: voices/<$TTS_VOICE or british_male> (voices/README.md)
-DEFAULT_PROMPT, DEFAULT_PROMPT_TEXT = tts_client.voice()
+# voices for requests without a prompt, chosen by language (tts_client.voice_for_text; voices/README.md)
+VOICES = {'default': tts_client.DEFAULT_VOICE, 'de': tts_client.GERMAN_VOICE or None}
+for _name in filter(None, VOICES.values()):
+    tts_client.voice(_name)  # fail at startup, not on the first request, if a voice is missing
 MAX_VOICES = 16  # prepared voices kept in memory (least recently used ones are dropped)
 
 app = FastAPI(title='CosyVoice TTS daemon')
@@ -93,7 +96,10 @@ def load_model():
     fp16 = torch.cuda.is_available()
     print(f'Loading {MODEL_DIR} (fp16={fp16})...', flush=True)
     model = AutoModel(model_dir=MODEL_DIR, fp16=fp16)
-    spk_id = voice_for(model, DEFAULT_PROMPT, DEFAULT_PROMPT_TEXT)  # so the first request does not pay for it
+    # prepare the routed voices up front, so the first request in each language does not pay for it
+    spk_id = voice_for(model, *tts_client.voice(VOICES['default']))
+    if VOICES['de']:
+        voice_for(model, *tts_client.voice(VOICES['de']))
     # one streamed synthesis, so the first real request does not pay the one-time CUDA warm-up (~2 s)
     tw = time.time()
     for _ in model.inference_zero_shot('This sentence warms up the model before the first request.', '', '',
@@ -113,6 +119,7 @@ def health():
             'cuda': torch.cuda.is_available(),
             'streaming': True,
             'sample_rate': model.sample_rate if model is not None else None,
+            'voices': VOICES,
             'load_seconds': round(state['load_seconds'], 1) if state['load_seconds'] else None}
 
 
@@ -124,10 +131,15 @@ def checked(req):
     text = req.text.strip()
     if not text:
         raise HTTPException(400, 'empty text')
-    prompt = os.path.abspath(req.prompt_path) if req.prompt_path else DEFAULT_PROMPT
+    if req.prompt_path:
+        if not req.prompt_text:
+            raise HTTPException(400, 'prompt_text (the transcript of prompt_path) is required with prompt_path')
+        prompt, prompt_text = os.path.abspath(req.prompt_path), req.prompt_text
+    else:
+        prompt, prompt_text = tts_client.voice_for_text(text)
     if not os.path.exists(prompt):
         raise HTTPException(400, f'prompt audio not found: {prompt}')
-    return model, text, prompt, req.prompt_text or DEFAULT_PROMPT_TEXT
+    return model, text, prompt, prompt_text
 
 
 def pcm16(speech, rate):

@@ -10,12 +10,14 @@ Environment:
     TTS_PLAYER   playback command reading raw PCM from stdin; {rate} is replaced by the sample
                  rate (default: pw-play --raw ..., else aplay -t raw ...)
     TTS_VOICE    default voice, a name in voices/ (default british_male; see voices/README.md)
+    TTS_VOICE_DE voice for German text (default austrian_male; empty: TTS_VOICE for everything)
 """
 import contextlib
 import http.client
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import urllib.error
@@ -25,7 +27,32 @@ import wave
 DAEMON_URL = 'http://127.0.0.1:{}'.format(os.environ.get('TTS_PORT', '50777'))
 VOICES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'voices')
 DEFAULT_VOICE = os.environ.get('TTS_VOICE', 'british_male')
+GERMAN_VOICE = os.environ.get('TTS_VOICE_DE', 'austrian_male')  # empty: German uses DEFAULT_VOICE too
 CV3_PROMPT_PREFIX = 'You are a helpful assistant.<|endofprompt|>'
+
+# frequent words of one language only (no "in", "an", "so", "was", "will", "war", "hat", ...)
+_GERMAN_WORDS = frozenset(
+    'der die das den dem des und ist nicht ich du er sie es wir ihr ein eine einen einem einer mit auf'
+    ' für von zu zum zur im auch noch nach wie oder aber wenn dass weil sich mich mir dir dich uns euch'
+    ' ja nein danke bitte fertig erledigt habe haben bist sind wird werden kann können soll sollen muss'
+    ' müssen gibt jetzt hier schon nur sehr alle alles bei aus über'.split())
+_ENGLISH_WORDS = frozenset(
+    'the and is are not you it with for of to this that were would can could should have has had be been'
+    ' do does did what which there their they them we our your my me he she his her a on at by from but'
+    ' if or all any yes done please thanks'.split())
+
+
+def language(text):
+    """'de' if text reads as German, else 'en'. A word-list heuristic - enough to pick a voice."""
+    words = re.findall(r'[a-zäöüß]+', text.lower())
+    german = sum(w in _GERMAN_WORDS or any(c in 'äöüß' for c in w) for w in words)
+    english = sum(w in _ENGLISH_WORDS for w in words)
+    return 'de' if german > english else 'en'
+
+
+def voice_for_text(text):
+    """Voice (audio path, prompt text) that should speak `text`: GERMAN_VOICE for German text."""
+    return voice(GERMAN_VOICE if GERMAN_VOICE and language(text) == 'de' else DEFAULT_VOICE)
 
 
 def voice(name=DEFAULT_VOICE):
