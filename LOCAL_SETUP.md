@@ -2,6 +2,11 @@
 
 Setup completed 2026-12-13. Everything below is already done — this file just documents it.
 
+**2026-12-14: moved to an RTX 5060 Laptop GPU (Blackwell, 8GB).** The venv there is
+rebuilt by `./local_setup.sh` (torch 2.11.0+cu128) — see
+[Rebuilding on another machine](#rebuilding-on-another-machine-eg-rtx-50xx--blackwell).
+The Environment section below describes the original P600 venv.
+
 ## Environment
 
 - Python 3.10 venv at `.venv/` (created with `uv`, system Python is 3.14 which is too new)
@@ -130,35 +135,41 @@ there would not even see the GPU. Everything else (repo patches, scripts, model
 weights) carries over. On the new machine (needs NVIDIA driver >= 570 for Blackwell):
 
 ```sh
-# 1. Copy the repo from the old machine (or git clone if you have a remote).
+# 1. Copy the repo from the old machine (or git clone --recursive if you have a remote).
 #    Exclude the venv and runtime dirs:
 rsync -a --exclude .venv --exclude .daemon --exclude output \
     <old-machine>:~/Projects/CosyVoice/ ~/Projects/CosyVoice/
-
 cd ~/Projects/CosyVoice
-uv venv --python 3.10 .venv        # or: python3.10 -m venv .venv + pip below
 
-# 2. Dependencies from requirements.txt, minus training/deploy/GPU-ONNX extras
-#    AND the torch pins (installed separately in step 3 — otherwise they would
-#    downgrade to 2.3.1+cu121):
-grep -viE 'deepspeed|tensorrt|onnxruntime-gpu|^--extra-index|^torch==|^torchaudio==' \
-    requirements.txt > /tmp/reqs.txt
-uv pip install -r /tmp/reqs.txt onnxruntime==1.18.0
+# 2. Build the venv, fetch the model if missing (from HuggingFace), run a smoke test.
+#    Idempotent; ~1-2 min with a warm uv cache. Needs `uv` on PATH — the devbox
+#    shell provides it (devbox.json, auto-loaded by direnv via .envrc).
+./local_setup.sh
 
-# 3. PyTorch with Blackwell support (cu128+; do this last so nothing downgrades it):
-uv pip install --upgrade torch torchaudio \
-    --index-url https://download.pytorch.org/whl/cu128
-#    (if resolution complains about missing deps, add: --extra-index-url https://pypi.org/simple)
-
-# 4. Model weights — already copied by the rsync above, or re-download (~5.1GB):
-.venv/bin/python -c "from modelscope import snapshot_download; \
-    snapshot_download('FunAudioLLM/Fun-CosyVoice3-0.5B-2512', \
-                      local_dir='pretrained_models/Fun-CosyVoice3-0.5B')"
-
-# 5. Verify + smoke test:
-.venv/bin/python -c "import torch; print(torch.__version__, torch.cuda.get_device_name(0))"
-./speak.py "Blackwell test"       # first run loads the model (~1 min)
+# 3. Use it:
+./speak.py "Blackwell test"
 ```
+
+Verified 2026-12-14 on an RTX 5060 Laptop GPU (Blackwell sm_120, 8GB, driver 620):
+torch 2.11.0+cu128, model load ~7–12s, first synthesis ~20s (one-time CUDA warm-up),
+then RTF ~0.6–0.7, peak VRAM ~3.3GB.
+
+Why `local_setup.sh` is more than `pip install -r requirements.txt` (each of these broke
+the earlier manual recipe):
+- **torch first, then pinned**: `openai-whisper==20231117` declares `triton<3`, so resolving
+  requirements.txt pulls torch back to 2.3.1 (no Blackwell kernels). The script installs
+  torch from the cu128 index first, constrains everything else to it and overrides
+  whisper's triton cap — CosyVoice only uses whisper's mel features and tokenizer, never
+  its triton kernels. `uv pip check` still reports that whisper/triton mismatch: expected.
+- **`setuptools<82` for sdist builds**: whisper's `setup.py` imports `pkg_resources`, which
+  setuptools >= 82 removed (`No module named 'pkg_resources'`). There is no `pkg_resources`
+  package to install; constraining the build environment is the fix.
+- **system compiler for pyworld**: inside the devbox shell CC/CXX/ld are Nix's toolchain,
+  which bakes `/nix/store` RUNPATHs into the extension; the script builds with /usr/bin/gcc.
+- **Matcha-TTS import path**: `cosyvoice` imports `matcha.*` from the submodule; the script
+  adds a `.pth` file to the venv (permanent form of FAQ.md's PYTHONPATH tip). Don't
+  `pip install -e third_party/Matcha-TTS` with its deps — its pins (diffusers 0.25,
+  gradio 3.x, ...) clash with CosyVoice's.
 
 Notes:
 - torchaudio >= 2.9 routes `load()`/`save()` through TorchCodec (needs FFmpeg) and removed
