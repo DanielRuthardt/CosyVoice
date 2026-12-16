@@ -48,6 +48,10 @@ With the daemon running, every `speak.py` call goes straight to synthesis
 (~30s for a sentence on the P600 instead of ~90s+). Only one model instance
 should run at a time (daemon OR webui) — 4GB VRAM fits exactly one.
 
+`start` is safe to run concurrently (a lock lets only one caller launch the model) and
+detaches the daemon into its own session, so it outlives the terminal or agent that
+started it; `start --no-wait` returns right after launching.
+
 ### Speech helper (`speak.py`) — recommended for everyday use
 
 Simple CLI that synthesizes text and plays it back (uses `pw-play`/`aplay`):
