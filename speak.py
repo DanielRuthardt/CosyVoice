@@ -7,8 +7,9 @@ Usage:
     echo "text" | ./speak.py -          # read text from stdin (one-shot)
 
 If the TTS daemon is running (./tts_daemon.sh start), synthesis goes through
-it - no ~1 minute model load per invocation - and its audio is streamed into
-the player while it is generated, so playback starts after about a second.
+it - no ~1 minute model load per invocation - and, on a GPU fast enough for it,
+its audio is streamed into the player while it is generated, so playback starts
+after about a second.
 Otherwise the model is loaded locally in this process (slower first call,
 works standalone).
 

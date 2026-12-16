@@ -7,7 +7,11 @@ $TTS_MODEL (default pretrained_models/Fun-CosyVoice3-0.5B). Requests without a
 voice get one by language: German text $TTS_VOICE_DE (default austrian_male),
 anything else $TTS_VOICE (default british_male) - names in voices/.
 
-    GET  /health      status, device, sample rate, streaming support
+Streaming needs a GPU that generates audio faster than it plays: the warm-up synthesis
+measures that, and only then does /health offer streaming (clients use /tts otherwise).
+$TTS_STREAM=on|off overrides the measurement on a GPU (default auto); a CPU never streams.
+
+    GET  /health      status, device, sample rate, streaming support, measured speed (rtf)
     POST /tts         {"text", "speed"?, "prompt_path"?, "prompt_text"?} -> complete WAV (16-bit PCM)
     POST /tts/stream  same request -> raw 16-bit little-endian mono PCM (rate in X-Sample-Rate),
                       sent while it is generated, so playback can start after the first chunk
@@ -58,9 +62,14 @@ VOICES = {'default': tts_client.DEFAULT_VOICE, 'de': tts_client.GERMAN_VOICE or 
 for _name in filter(None, VOICES.values()):
     tts_client.voice(_name)  # fail at startup, not on the first request, if a voice is missing
 MAX_VOICES = 16  # prepared voices kept in memory (least recently used ones are dropped)
+STREAM_MODE = os.environ.get('TTS_STREAM', 'auto')
+if STREAM_MODE not in ('auto', 'on', 'off'):
+    sys.exit(f'tts_daemon: TTS_STREAM must be auto, on or off, not {STREAM_MODE!r}')
+MAX_STREAM_RTF = 0.8  # synthesis seconds per audio second; above it, playback would catch up and stutter
+WARMUP_TEXT = 'This sentence warms up the model before the first request.'
 
 app = FastAPI(title='CosyVoice TTS daemon')
-state = {'model': None, 'lock': threading.Lock(), 'load_seconds': None}
+state = {'model': None, 'lock': threading.Lock(), 'load_seconds': None, 'rtf': None, 'streaming': False}
 voices = collections.OrderedDict()  # (path, mtime, size, transcript) -> zero-shot speaker id
 voice_ids = itertools.count()
 
@@ -91,6 +100,21 @@ def voice_for(model, prompt_path, prompt_text):
     return spk_id
 
 
+def stream_rtf(times, samples, rate):
+    """Synthesis seconds per audio second after the first chunk (which also pays the one-time
+    CUDA warm-up), from chunk arrival times and lengths; None with fewer than two chunks."""
+    if len(times) < 2 or sum(samples[1:]) == 0:
+        return None
+    return (times[-1] - times[0]) / (sum(samples[1:]) / rate)
+
+
+def streaming_on(rtf, cuda):
+    """Offer /tts/stream? Only on a GPU, and in auto mode only if it generates fast enough."""
+    if not cuda or STREAM_MODE == 'off':
+        return False
+    return STREAM_MODE == 'on' or (rtf is not None and rtf <= MAX_STREAM_RTF)
+
+
 @app.on_event('startup')
 def load_model():
     t0 = time.time()
@@ -102,12 +126,18 @@ def load_model():
     spk_id = voice_for(model, *tts_client.voice(VOICES['default']))
     if VOICES['de']:
         voice_for(model, *tts_client.voice(VOICES['de']))
-    # one streamed synthesis, so the first real request does not pay the one-time CUDA warm-up (~2 s)
+    # one streamed synthesis, so the first real request does not pay the one-time CUDA warm-up (~2 s);
+    # its chunk times also show whether this device keeps ahead of playback, which streaming needs
     tw = time.time()
-    for _ in model.inference_zero_shot('This sentence warms up the model before the first request.', '', '',
-                                       zero_shot_spk_id=spk_id, stream=True):
-        pass
-    print(f'Warm-up synthesis took {time.time() - tw:.1f}s.', flush=True)
+    times, samples = [], []
+    for chunk in model.inference_zero_shot(WARMUP_TEXT, '', '', zero_shot_spk_id=spk_id, stream=True):
+        times.append(time.time())
+        samples.append(chunk['tts_speech'].shape[1])
+    state['rtf'] = stream_rtf(times, samples, model.sample_rate)
+    state['streaming'] = streaming_on(state['rtf'], torch.cuda.is_available())
+    speed = f'RTF {state["rtf"]:.2f} after the first chunk' if state['rtf'] is not None else 'speed unknown'
+    print(f'Warm-up synthesis took {time.time() - tw:.1f}s ({len(times)} chunks, {speed}): streaming '
+          f'{"on" if state["streaming"] else "off"} (TTS_STREAM={STREAM_MODE}).', flush=True)
     state['model'] = model
     state['load_seconds'] = time.time() - t0
     print(f'Model ready in {state["load_seconds"]:.0f}s. '
@@ -119,7 +149,8 @@ def health():
     model = state['model']
     return {'status': 'ok' if model is not None else 'loading',
             'cuda': torch.cuda.is_available(),
-            'streaming': True,
+            'streaming': state['streaming'],
+            'rtf': round(state['rtf'], 2) if state['rtf'] is not None else None,
             'sample_rate': model.sample_rate if model is not None else None,
             'voices': VOICES,
             'load_seconds': round(state['load_seconds'], 1) if state['load_seconds'] else None}

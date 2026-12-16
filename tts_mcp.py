@@ -2,9 +2,9 @@
 """tts_mcp.py - MCP server that lets agents speak through the shared CosyVoice TTS daemon.
 
 Tools:
-    speak               say text on this machine's speakers; the audio is streamed from the daemon
-                        while it is generated, so playback starts after about a second
-                        (returns when playback has finished)
+    speak               say text on this machine's speakers; on a fast GPU the audio is streamed
+                        from the daemon while it is generated, so playback starts after about a
+                        second (returns when playback has finished)
     synthesize_to_file  synthesize text into a new WAV file without playing it
 
 Every MCP client session starts its own copy of this small stdio server (no torch, starts in
@@ -253,8 +253,9 @@ def clean(text):
 async def speak(ctx: Context, text: Text, speed: Speed = 1.0) -> str:
     """Say something out loud on the user's computer; returns when it has been played.
 
-    The audio streams while it is generated, so it starts after about a second. Speech from
-    several agents is queued, so it never overlaps.
+    On a fast GPU the audio streams while it is generated, so it starts after about a second;
+    on slower hardware it plays once it is complete. Speech from several agents is queued, so
+    it never overlaps.
     """
     text = clean(text)
     note = await ensure_daemon(ctx)

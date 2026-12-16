@@ -102,7 +102,8 @@ def open_speech(payload, info=None):
     yields raw PCM - while it is generated if the daemon streams (GPU daemons), else all at once.
     Close the reader when done; closing it early tells the daemon to stop."""
     info = info if info is not None else (health() or {})
-    if info.get('streaming') and info.get('cuda'):  # on a CPU daemon, streaming would stutter
+    # the daemon offers streaming only on a GPU that generates faster than it plays (measured at warm-up)
+    if info.get('streaming') and info.get('cuda'):
         resp = request('/tts/stream', payload)
         return resp, int(resp.headers['X-Sample-Rate'])
     with request('/tts', payload) as resp:

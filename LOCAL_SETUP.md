@@ -66,8 +66,13 @@ even the first request is fast.
 
 Besides `/tts` (a complete WAV), `/tts/stream` sends raw 16-bit PCM while it is generated:
 `speak.py` and the MCP server pipe it straight into the player, so speech starts after
-~0.6 s instead of after the whole text (GPU daemons only; a CPU daemon could not keep up,
-so clients use `/tts` there). A client that disconnects stops the generation within a second.
+~0.6 s instead of after the whole text. That needs a device that generates faster than it
+plays. The warm-up synthesis measures this (`rtf` in the log and in `/health`: synthesis
+seconds per audio second), and the daemon offers streaming only up to 0.8. Measured: RTX
+5060 0.24, this laptop's CPU 6.2; the P600 needed ~7.6 on a first run with the original
+code. Slower devices get the complete WAV: speech starts later, but without gaps.
+`TTS_STREAM=on|off ./tts_daemon.sh restart` overrides the measurement on a GPU; a CPU never
+streams. A client that disconnects stops the generation within a second.
 
 ### Speech helper (`speak.py`) — recommended for everyday use
 
@@ -90,8 +95,8 @@ on 2026-12-16 to replace the upstream Chinese-female prompt (`asset/zero_shot_pr
 whose accent carried into English and German. `TTS_VOICE` / `TTS_VOICE_DE` select other
 voices from `voices/` (for the daemon, and so for MCP agents: when it starts). Only one-shot runs that
 synthesize locally write WAVs to `output/` — interactive and daemon runs play
-audio without saving files. Through the daemon the audio is streamed into the player, so
-it starts after ~0.6 s.
+audio without saving files. Through the daemon the audio is streamed into the player (on a
+GPU fast enough for it, see above), so it starts after ~0.6 s.
 Note: model load takes ~1 minute per invocation — in interactive mode you pay it once,
 and the daemon above removes that cost entirely.
 
@@ -108,7 +113,7 @@ Vulkan EP). CPU always works as a fallback.
 ### MCP server for agents (`tts_mcp.py`)
 
 Gives MCP clients (OpenCode, Claude Code, ...) text-to-speech through the daemon: tool
-`speak` says text out loud (streamed: playback starts after ~0.6 s) and returns once it
+`speak` says text out loud (streamed on a fast GPU: playback starts after ~0.6 s) and returns once it
 has been played; `synthesize_to_file` writes a WAV instead (default: `output/mcp_*.wav`). Every agent session runs its own
 small copy of the server (stdio, no torch), and all copies share the one daemon:
 
