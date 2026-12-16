@@ -340,7 +340,7 @@ Notes:
 
 ```sh
 .venv/bin/python -m unittest discover -v tests      # unit tests, ~2 s
-.venv-mcp/bin/python tests/e2e_mcp.py               # MCP server end to end, ~30 s; needs the daemon running
+.venv-mcp/bin/python tests/e2e_mcp.py               # MCP server end to end; needs the daemon running
 .venv-mcp/bin/python tests/e2e_mcp.py --cold        # also the autostart: stops the daemon first
 .venv/bin/python tests/tokens_check.py save|compare FILE   # around a change to the model code
 ```
@@ -351,9 +351,13 @@ Notes:
   daemon, with both handshakes. Audio goes to `tests/fake_player.py`, which stays silent
   and logs what it received. Checked: speech in both languages arrives complete; WAV
   files (format, never overwriting, path checks); argument checks; speed; two agents
-  take turns; a cancelled call and a killed server stop their playback at once. With
-  `--cold`: `lazy`, `eager` and `off` autostart, with progress while the model loads —
-  afterwards the daemon runs with default settings. Exit status 1 if a check failed.
+  take turns; a cancelled call and a killed server stop their playback at once; a call
+  cancelled during synthesis, and a client that goes away (`/tts`, `/tts/stream`), stop
+  the daemon's work too. With `--cold`: `lazy`, `eager` and `off` autostart, with
+  progress while the model loads — afterwards the daemon runs with default settings.
+  Waits scale with the measured speed (`rtf`), so slow devices pass as well: 34 s on the
+  RTX 5060, 5½ minutes on this laptop's CPU (RTF 6.5–8.6, so without streaming).
+  Exit status 1 if a check failed.
 - **`tokens_check.py`**: run `save` before and `compare` after a change to the model code
   (a speed patch, say), on the same machine: the speech tokens of fixed texts and seeds
   must stay identical. They depend on the GPU and the PyTorch build, so a saved file is

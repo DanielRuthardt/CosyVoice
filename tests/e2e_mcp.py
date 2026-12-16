@@ -5,8 +5,10 @@ the real TTS daemon. Audio goes to tests/fake_player.py, which stays silent and 
     .venv-mcp/bin/python tests/e2e_mcp.py          # needs a running daemon: ./tts_daemon.sh start
     .venv-mcp/bin/python tests/e2e_mcp.py --cold   # also stops the daemon to test the autostart;
                                                    # it ends up running with default settings
-Exit status: 0 if every check passed, 1 if one failed, 2 if the daemon is not running.
+Waits scale with the daemon's measured speed (rtf in /health), so slow GPUs and CPUs pass too,
+just more slowly. Exit status: 0 if every check passed, 1 if one failed, 2 if no daemon runs.
 """
+import http.client
 import json
 import os
 import re
@@ -29,11 +31,14 @@ import tts_client  # noqa: E402
 SERVER = os.path.join(REPO, 'tts_mcp.py')
 DAEMON_SH = os.path.join(REPO, 'tts_daemon.sh')
 PLAYER = os.path.join(TESTS, 'fake_player.py')
+PORT = int(os.environ.get('TTS_PORT', '50777'))
 EN = 'The build has finished, and all of the tests have passed.'
 DE = 'Der Build ist fertig, und alle Tests sind erfolgreich durchgelaufen.'
+MEDIUM = 'This announcement takes a few seconds, so that there is time to interrupt it.'
 LONG = ('This is a long announcement, so that there is time to interrupt it. It goes on for several '
         'sentences. Each of them adds a few more seconds of speech. Nobody should hear the end of it.')
 SPOKE = re.compile(r'Spoke (\d+\.\d)s of audio; the first audio was ready after (\d+\.\d)s\.')
+RTF = 1.0  # synthesis seconds per audio second, from /health once the daemon runs
 results = []
 
 
@@ -42,11 +47,17 @@ def check(name, ok, detail=''):
     print(f'{"PASS" if ok else "FAIL"}  {name}' + ('' if ok or not detail else f'\n      {detail}'), flush=True)
 
 
-def server(player_log, **env):
+def synthesis_time(audio_seconds):
+    """Generous upper bound for synthesizing that much audio on this daemon."""
+    return 30 + 3 * RTF * audio_seconds
+
+
+def server(player_log, speedup='4', **env):
     """stdio parameters for a tts_mcp.py session that plays into the fake player."""
-    return StdioServerParameters(command=SERVER, env=dict(
-        os.environ, FAKE_PLAYER_LOG=player_log, FAKE_PLAYER_SPEEDUP='4',
-        TTS_PLAYER=f'{shlex.quote(sys.executable)} {shlex.quote(PLAYER)} {{rate}}', **env))
+    environment = dict(os.environ)
+    environment.update(FAKE_PLAYER_LOG=player_log, FAKE_PLAYER_SPEEDUP=speedup,
+                       TTS_PLAYER=f'{shlex.quote(sys.executable)} {shlex.quote(PLAYER)} {{rate}}', **env)
+    return StdioServerParameters(command=SERVER, env=environment)
 
 
 async def call(client, tool, arguments, **kwargs):
@@ -75,6 +86,10 @@ def running(pid):
         return False
 
 
+def busy():
+    return (tts_client.health() or {}).get('busy')
+
+
 async def wait_for(condition, timeout):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -85,6 +100,13 @@ async def wait_for(condition, timeout):
     return condition()
 
 
+def wait_sync(condition, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and not condition():
+        time.sleep(0.1)
+    return condition()
+
+
 def wav_seconds(path):
     with wave.open(path) as w:
         return w.getnframes() / w.getframerate(), (w.getnchannels(), w.getsampwidth(), w.getframerate())
@@ -92,9 +114,9 @@ def wav_seconds(path):
 
 async def test_daemon_and_tools(log):
     info = tts_client.health() or {}
-    check('daemon /health: ok, voices, streaming decision and measured speed',
+    check('daemon /health: ok, voices, streaming decision, measured speed, busy flag',
           info.get('status') == 'ok' and info.get('voices', {}).get('default') and isinstance(info.get('streaming'), bool)
-          and (info.get('rtf') is None or info['rtf'] > 0), info)
+          and (info.get('rtf') is None or info['rtf'] > 0) and info.get('busy') is False, info)
     for mode in ('legacy', 'auto'):  # classic initialize handshake / discovery of the newer revision
         async with Client(server(log), mode=mode) as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
@@ -147,7 +169,7 @@ async def test_files(log):
             seconds = {}
             for speed in (1.0, 1.5):
                 path = os.path.join(d, f'speed_{speed}.wav')
-                await call(client, 'synthesize_to_file', {'text': LONG, 'path': path, 'speed': speed})
+                await call(client, 'synthesize_to_file', {'text': MEDIUM, 'path': path, 'speed': speed})
                 seconds[speed] = wav_seconds(path)[0] if os.path.exists(path) else 0
             ratio = seconds[1.5] / seconds[1.0] if seconds[1.0] else 0
             check('speed 1.5 speaks faster', 0.5 < ratio < 0.85, f'duration ratio {ratio:.2f}')
@@ -173,28 +195,47 @@ async def test_turns(log):
 
 
 async def test_interruptions(log):
-    async with Client(server(log)) as client:
+    # real-time playback of a few seconds: time enough to interrupt it once it has started
+    async with Client(server(log, speedup='1')) as client:
         n = len(events(log))
         async with anyio.create_task_group() as tg:
-            tg.start_soon(call, client, 'speak', {'text': LONG})
-            started = await wait_for(lambda: [e for e in events(log)[n:] if e['event'] == 'start'], 60)
+            tg.start_soon(call, client, 'speak', {'text': MEDIUM})
+            started = await wait_for(lambda: [e for e in events(log)[n:] if e['event'] == 'start'], synthesis_time(6))
             await anyio.sleep(0.5)
             tg.cancel_scope.cancel()
         pid = started[0]['pid'] if started else None
         stopped = pid and await wait_for(lambda: not running(pid), 3)
         ended = [e for e in events(log)[n:] if e['event'] == 'end']
-        check('cancelling a speak call stops its playback at once', stopped and not ended, events(log)[n:])
+        check('cancelling a speak call stops its playback at once', stopped and not ended,
+              events(log)[n:] or 'playback did not start in time')
         t0 = time.monotonic()
         error, out = await call(client, 'speak', {'text': EN})
         check('after a cancelled call, the next one plays normally', not error and SPOKE.match(out), out)
         print(f'      (took {time.monotonic() - t0:.1f}s)')
 
+    async with Client(server(log)) as client:  # cancelled before any audio, while being synthesized
+        n = len(events(log))
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call, client, 'speak', {'text': LONG})
+            was_busy = await wait_for(busy, 30)
+            await anyio.sleep(1)
+            tg.cancel_scope.cancel()
+        t0 = time.monotonic()
+        idle = await wait_for(lambda: busy() is False, 5 + 3 * RTF)
+        took = time.monotonic() - t0
+        await anyio.sleep(1)
+        players = {e['pid'] for e in events(log)[n:] if e['event'] == 'start'}
+        check('a call cancelled during synthesis stops the daemon too, and nothing plays on',
+              was_busy and idle and not any(map(running, players)) and not [e for e in events(log)[n:] if e['event'] == 'end'],
+              f'daemon busy at the cancel: {was_busy}, idle again after {took:.1f}s: {idle}, players: {events(log)[n:]}')
+        print(f'      (daemon idle {took:.1f}s after the cancel)')
+
     n = len(events(log))
     started = []
     try:
-        async with Client(server(log)) as client, anyio.create_task_group() as tg:
-            tg.start_soon(call, client, 'speak', {'text': LONG})
-            started = await wait_for(lambda: [e for e in events(log)[n:] if e['event'] == 'start'], 60)
+        async with Client(server(log, speedup='1')) as client, anyio.create_task_group() as tg:
+            tg.start_soon(call, client, 'speak', {'text': MEDIUM})
+            started = await wait_for(lambda: [e for e in events(log)[n:] if e['event'] == 'start'], synthesis_time(6))
             if started:
                 os.kill(started[0]['ppid'], signal.SIGKILL)  # the MCP server dies without cleaning up
             await anyio.sleep(1)
@@ -204,7 +245,21 @@ async def test_interruptions(log):
     pid = started[0]['pid'] if started else None
     stopped = pid and await wait_for(lambda: not running(pid), 3)
     check('a killed MCP server takes its playback with it',
-          stopped and any(e['event'] == 'terminated' for e in events(log)[n:]), events(log)[n:])
+          stopped and any(e['event'] == 'terminated' for e in events(log)[n:]), events(log)[n:] or 'playback did not start in time')
+
+
+def test_client_gone():
+    """A client that is killed cannot cancel: the daemon has to notice its closed connection."""
+    for path in ('/tts', '/tts/stream'):
+        conn = http.client.HTTPConnection('127.0.0.1', PORT, timeout=600)
+        conn.request('POST', path, body=json.dumps({'text': LONG}).encode(), headers={'Content-Type': 'application/json'})
+        was_busy = wait_sync(busy, 30)
+        time.sleep(1)
+        conn.close()  # gone without reading the answer, like a killed process
+        t0 = time.monotonic()
+        idle = wait_sync(lambda: busy() is False, 5 + 3 * RTF)
+        check(f'{path} stops when its client goes away', was_busy and idle,
+              f'busy: {was_busy}, idle again after {time.monotonic() - t0:.1f}s: {idle}')
 
 
 async def test_autostart(log):
@@ -233,6 +288,7 @@ async def test_autostart(log):
 
 
 async def main():
+    global RTF
     cold = '--cold' in sys.argv[1:]
     if not cold and (tts_client.health() or {}).get('status') != 'ok':
         print('The TTS daemon is not running: ./tts_daemon.sh start (or run with --cold)', file=sys.stderr)
@@ -241,11 +297,14 @@ async def main():
         log = os.path.join(d, 'player.log')
         if cold:
             await test_autostart(log)
+        RTF = (tts_client.health() or {}).get('rtf') or 1.0
+        print(f'(daemon speed: RTF {RTF})')
         await test_daemon_and_tools(log)
         await test_speak(log)
         await test_files(log)
         await test_turns(log)
         await test_interruptions(log)
+        test_client_gone()
     failed = [name for name, ok in results if not ok]
     print(f'\n{len(results) - len(failed)}/{len(results)} checks passed')
     return 1 if failed else 0
