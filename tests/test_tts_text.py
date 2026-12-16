@@ -1,7 +1,11 @@
-"""Tests for tts_text.prepare(). Run from the repo root:  .venv/bin/python -m unittest -v test_tts_text"""
+"""Tests for tts_text.prepare(). Run from the repo root:
+    .venv/bin/python -m unittest discover -v tests"""
+import os
+import sys
 import unittest
 
-import tts_text
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import tts_text  # noqa: E402
 
 SAME = None  # expected: unchanged
 

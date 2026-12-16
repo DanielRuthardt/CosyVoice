@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""End-to-end tests: the MCP server (tts_mcp.py), driven by the official MCP SDK client, against
+the real TTS daemon. Audio goes to tests/fake_player.py, which stays silent and logs what it got.
+
+    .venv-mcp/bin/python tests/e2e_mcp.py          # needs a running daemon: ./tts_daemon.sh start
+    .venv-mcp/bin/python tests/e2e_mcp.py --cold   # also stops the daemon to test the autostart;
+                                                   # it ends up running with default settings
+Exit status: 0 if every check passed, 1 if one failed, 2 if the daemon is not running.
+"""
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import wave
+
+import anyio
+from mcp import Client, MCPError, StdioServerParameters
+
+TESTS = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(TESTS)
+sys.path.insert(0, REPO)
+import tts_client  # noqa: E402
+
+SERVER = os.path.join(REPO, 'tts_mcp.py')
+DAEMON_SH = os.path.join(REPO, 'tts_daemon.sh')
+PLAYER = os.path.join(TESTS, 'fake_player.py')
+EN = 'The build has finished, and all of the tests have passed.'
+DE = 'Der Build ist fertig, und alle Tests sind erfolgreich durchgelaufen.'
+LONG = ('This is a long announcement, so that there is time to interrupt it. It goes on for several '
+        'sentences. Each of them adds a few more seconds of speech. Nobody should hear the end of it.')
+SPOKE = re.compile(r'Spoke (\d+\.\d)s of audio; the first audio was ready after (\d+\.\d)s\.')
+results = []
+
+
+def check(name, ok, detail=''):
+    results.append((name, bool(ok)))
+    print(f'{"PASS" if ok else "FAIL"}  {name}' + ('' if ok or not detail else f'\n      {detail}'), flush=True)
+
+
+def server(player_log, **env):
+    """stdio parameters for a tts_mcp.py session that plays into the fake player."""
+    return StdioServerParameters(command=SERVER, env=dict(
+        os.environ, FAKE_PLAYER_LOG=player_log, FAKE_PLAYER_SPEEDUP='4',
+        TTS_PLAYER=f'{shlex.quote(sys.executable)} {shlex.quote(PLAYER)} {{rate}}', **env))
+
+
+async def call(client, tool, arguments, **kwargs):
+    """(is_error, text) of a tool call; argument validation errors count as errors."""
+    try:
+        result = await client.call_tool(tool, arguments, **kwargs)
+    except MCPError as e:
+        return True, str(e)
+    return result.is_error, ' '.join(c.text for c in result.content if c.type == 'text')
+
+
+def events(player_log):
+    try:
+        with open(player_log) as f:
+            return [json.loads(line) for line in f]
+    except FileNotFoundError:
+        return []
+
+
+def running(pid):
+    """Process exists and is not a zombie."""
+    try:
+        with open(f'/proc/{pid}/stat') as f:
+            return f.read().rsplit(')', 1)[1].split()[0] != 'Z'
+    except OSError:
+        return False
+
+
+async def wait_for(condition, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = condition()
+        if value:
+            return value
+        await anyio.sleep(0.1)
+    return condition()
+
+
+def wav_seconds(path):
+    with wave.open(path) as w:
+        return w.getnframes() / w.getframerate(), (w.getnchannels(), w.getsampwidth(), w.getframerate())
+
+
+async def test_daemon_and_tools(log):
+    info = tts_client.health() or {}
+    check('daemon /health: ok, voices, streaming decision and measured speed',
+          info.get('status') == 'ok' and info.get('voices', {}).get('default') and isinstance(info.get('streaming'), bool)
+          and (info.get('rtf') is None or info['rtf'] > 0), info)
+    for mode in ('legacy', 'auto'):  # classic initialize handshake / discovery of the newer revision
+        async with Client(server(log), mode=mode) as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            check(f'{mode} connection: tools speak and synthesize_to_file, text required',
+                  set(tools) == {'speak', 'synthesize_to_file'}
+                  and all('text' in t.input_schema.get('required', []) for t in tools.values()), sorted(tools))
+
+
+async def test_speak(log):
+    async with Client(server(log, TTS_MCP_MAX_CHARS='300')) as client:
+        for lang, text in (('English', EN), ('German', DE)):
+            n = len(events(log))
+            error, out = await call(client, 'speak', {'text': text})
+            spoke = SPOKE.match(out)
+            check(f'speak ({lang}) reports what it played', not error and spoke, out)
+            ends = [e for e in events(log)[n:] if e['event'] == 'end']
+            check(f'speak ({lang}): the player got all of it, 24 kHz',
+                  spoke and len(ends) == 1 and ends[0]['rate'] == 24000
+                  and abs(ends[0]['bytes'] / 2 / 24000 - float(spoke[1])) < 0.06, ends)
+        error, out = await call(client, 'speak', {'text': '   '})
+        check('speak refuses empty text', error and 'Nothing to say' in out, out)
+        error, out = await call(client, 'speak', {'text': 'Far too long. ' * 30})
+        check('speak refuses text over TTS_MCP_MAX_CHARS', error, out)
+
+
+async def test_files(log):
+    async with Client(server(log)) as client:
+        error, out = await call(client, 'synthesize_to_file', {'text': EN})
+        wrote = re.match(r'Wrote (/\S+\.wav) \((\d+\.\d)s, 24 kHz mono 16-bit PCM; synthesis took', out)
+        ok = not error and wrote and os.path.dirname(wrote[1]) == os.path.join(REPO, 'output')
+        if ok:
+            seconds, fmt = wav_seconds(wrote[1])
+            ok = fmt == (1, 2, 24000) and abs(seconds - float(wrote[2])) < 0.06
+            os.remove(wrote[1])
+        check('synthesize_to_file: by default a new 24 kHz mono 16-bit WAV in output/', ok, out)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'speech.wav')
+            error, out = await call(client, 'synthesize_to_file', {'text': EN, 'path': path})
+            check('synthesize_to_file writes to the given absolute path', not error and os.path.getsize(path) > 44, out)
+            before = os.stat(path)
+            error, out = await call(client, 'synthesize_to_file', {'text': DE, 'path': path})
+            after = os.stat(path)
+            check('synthesize_to_file never overwrites a file',
+                  error and 'already exists' in out and (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns), out)
+            for why, bad, message in (('a relative path', 'speech2.wav', 'must be absolute'),
+                                      ('a name not ending in .wav', os.path.join(d, 'speech.mp3'), 'must end in .wav'),
+                                      ('a missing directory', os.path.join(d, 'missing', 'x.wav'), 'does not exist')):
+                error, out = await call(client, 'synthesize_to_file', {'text': EN, 'path': bad})
+                check(f'synthesize_to_file refuses {why}', error and message in out, out)
+            seconds = {}
+            for speed in (1.0, 1.5):
+                path = os.path.join(d, f'speed_{speed}.wav')
+                await call(client, 'synthesize_to_file', {'text': LONG, 'path': path, 'speed': speed})
+                seconds[speed] = wav_seconds(path)[0] if os.path.exists(path) else 0
+            ratio = seconds[1.5] / seconds[1.0] if seconds[1.0] else 0
+            check('speed 1.5 speaks faster', 0.5 < ratio < 0.85, f'duration ratio {ratio:.2f}')
+
+
+async def test_turns(log):
+    n = len(events(log))
+    outcomes = []
+    async with Client(server(log)) as a, Client(server(log)) as b:
+        async def say(client, text):
+            outcomes.append(await call(client, 'speak', {'text': text}))
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(say, a, EN)
+            tg.start_soon(say, b, DE)
+    spans = {}
+    for e in events(log)[n:]:
+        spans.setdefault(e['pid'], {})[e['event']] = e['t']
+    times = sorted((s.get('start', 0), s.get('end', 0)) for s in spans.values())  # per playback
+    check('two agents speaking at once take turns',
+          len(outcomes) == 2 and not any(error for error, _ in outcomes) and len(times) == 2
+          and all(end for _, end in times) and times[0][1] <= times[1][0], f'{outcomes} {times}')
+
+
+async def test_interruptions(log):
+    async with Client(server(log)) as client:
+        n = len(events(log))
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call, client, 'speak', {'text': LONG})
+            started = await wait_for(lambda: [e for e in events(log)[n:] if e['event'] == 'start'], 60)
+            await anyio.sleep(0.5)
+            tg.cancel_scope.cancel()
+        pid = started[0]['pid'] if started else None
+        stopped = pid and await wait_for(lambda: not running(pid), 3)
+        ended = [e for e in events(log)[n:] if e['event'] == 'end']
+        check('cancelling a speak call stops its playback at once', stopped and not ended, events(log)[n:])
+        t0 = time.monotonic()
+        error, out = await call(client, 'speak', {'text': EN})
+        check('after a cancelled call, the next one plays normally', not error and SPOKE.match(out), out)
+        print(f'      (took {time.monotonic() - t0:.1f}s)')
+
+    n = len(events(log))
+    started = []
+    try:
+        async with Client(server(log)) as client, anyio.create_task_group() as tg:
+            tg.start_soon(call, client, 'speak', {'text': LONG})
+            started = await wait_for(lambda: [e for e in events(log)[n:] if e['event'] == 'start'], 60)
+            if started:
+                os.kill(started[0]['ppid'], signal.SIGKILL)  # the MCP server dies without cleaning up
+            await anyio.sleep(1)
+            tg.cancel_scope.cancel()
+    except Exception:  # noqa: BLE001 - the session broke, as intended
+        pass
+    pid = started[0]['pid'] if started else None
+    stopped = pid and await wait_for(lambda: not running(pid), 3)
+    check('a killed MCP server takes its playback with it',
+          stopped and any(e['event'] == 'terminated' for e in events(log)[n:]), events(log)[n:])
+
+
+async def test_autostart(log):
+    subprocess.run([DAEMON_SH, 'stop'], stdout=subprocess.DEVNULL, check=True)
+    async with Client(server(log, TTS_MCP_AUTOSTART='off')) as client:
+        error, out = await call(client, 'speak', {'text': EN})
+    check('TTS_MCP_AUTOSTART=off: a stopped daemon is reported, not started',
+          error and 'TTS_MCP_AUTOSTART=off' in out and tts_client.health() is None, out)
+
+    progress = []
+
+    async def on_progress(done, total, message):
+        progress.append(message)
+
+    t0 = time.monotonic()
+    async with Client(server(log)) as client:
+        error, out = await call(client, 'speak', {'text': EN}, progress_callback=on_progress)
+    check('the first call starts a stopped daemon and then speaks', not error and 'was not running' in out, out)
+    check('progress is reported while the model loads', progress and 'Loading the TTS model' in progress[-1], progress[-3:])
+    print(f'      (cold start and speech took {time.monotonic() - t0:.0f}s)')
+
+    subprocess.run([DAEMON_SH, 'stop'], stdout=subprocess.DEVNULL, check=True)
+    async with Client(server(log, TTS_MCP_AUTOSTART='eager')):
+        up = await wait_for(lambda: (tts_client.health() or {}).get('status') == 'ok', 300)
+    check('TTS_MCP_AUTOSTART=eager starts the daemon without a tool call', up)
+
+
+async def main():
+    cold = '--cold' in sys.argv[1:]
+    if not cold and (tts_client.health() or {}).get('status') != 'ok':
+        print('The TTS daemon is not running: ./tts_daemon.sh start (or run with --cold)', file=sys.stderr)
+        return 2
+    with tempfile.TemporaryDirectory() as d:
+        log = os.path.join(d, 'player.log')
+        if cold:
+            await test_autostart(log)
+        await test_daemon_and_tools(log)
+        await test_speak(log)
+        await test_files(log)
+        await test_turns(log)
+        await test_interruptions(log)
+    failed = [name for name, ok in results if not ok]
+    print(f'\n{len(results) - len(failed)}/{len(results)} checks passed')
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(anyio.run(main))

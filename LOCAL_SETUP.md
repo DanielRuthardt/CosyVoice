@@ -174,7 +174,7 @@ language was checked by ear. Not covered: the accusative ("ein Test" where Germa
 drei"), IDs with a leading zero or 16+ digits (from 5 digits on, the frontend spells them out
 in English). With
 `COSYVOICE_WETEXT=1`, wetext's English rules run on German text first. Tests:
-`.venv/bin/python -m unittest -v test_tts_text`.
+`tests/test_tts_text.py` (see "Tests").
 
 ### Using a different model
 
@@ -312,6 +312,29 @@ Notes:
 - Keep `onnxruntime` CPU-only here too — the GPU build needs system cuDNN 9 and
   conflicts with torch's bundled cuDNN; the provider-check patches handle this.
 - Everything else (`tts_daemon.sh`, `run_webui.sh`, allocator settings) works unchanged.
+
+## Tests
+
+```sh
+.venv/bin/python -m unittest discover -v tests      # unit tests, ~2 s
+.venv-mcp/bin/python tests/e2e_mcp.py               # MCP server end to end, ~30 s; needs the daemon running
+.venv-mcp/bin/python tests/e2e_mcp.py --cold        # also the autostart: stops the daemon first
+.venv/bin/python tests/tokens_check.py save|compare FILE   # around a change to the model code
+```
+
+- **Unit tests**: the number rules of `tts_text.py` (also that the patched frontend leaves
+  prepared text intact) and the daemon's streaming decision.
+- **`e2e_mcp.py`** drives `tts_mcp.py` with the official MCP SDK client against the real
+  daemon, with both handshakes. Audio goes to `tests/fake_player.py`, which stays silent
+  and logs what it received. Checked: speech in both languages arrives complete; WAV
+  files (format, never overwriting, path checks); argument checks; speed; two agents
+  take turns; a cancelled call and a killed server stop their playback at once. With
+  `--cold`: `lazy`, `eager` and `off` autostart, with progress while the model loads —
+  afterwards the daemon runs with default settings. Exit status 1 if a check failed.
+- **`tokens_check.py`**: run `save` before and `compare` after a change to the model code
+  (a speed patch, say), on the same machine: the speech tokens of fixed texts and seeds
+  must stay identical. They depend on the GPU and the PyTorch build, so a saved file is
+  only good for that machine.
 
 ## Known caveats
 
