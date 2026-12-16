@@ -4,7 +4,7 @@ Setup completed 2026-12-13. Everything below is already done — this file just 
 
 **2026-12-14: moved to an RTX 5060 Laptop GPU (Blackwell, 8GB).** The venv there is
 rebuilt by `./local_setup.sh` (torch 2.11.0+cu128) — see
-[Rebuilding on another machine](#rebuilding-on-another-machine-eg-rtx-50xx--blackwell).
+[Rebuilding on another machine](#rebuilding-on-another-machine).
 The Environment section below describes the original P600 venv.
 
 ## Environment
@@ -197,9 +197,9 @@ Note: CV3 zero-shot needs the `You are a helpful assistant.<|endofprompt|>` pref
 in the prompt transcript (already in speak.py's default); older models take the
 plain transcript via `--prompt-text`.
 
-Moving to another machine: Ampere and newer NVIDIA cards work with current torch
-builds; Blackwell (RTX 50xx) needs PyTorch cu128+ (rebuild the venv). The fp16
-compression is optional elsewhere — keep it only if VRAM is tight.
+Moving to another machine: rebuild the venv with `./local_setup.sh`, which picks the
+PyTorch build for that GPU (see "Rebuilding on another machine"). The fp16 compression
+is optional on cards with more VRAM — keep it only if VRAM is tight.
 
 ### Web UI
 
@@ -223,11 +223,28 @@ for i, b in enumerate(m.inference_zero_shot('你好，世界！', 'You are a hel
 Verified: 10.6s of audio synthesized, RTF ~7.6 on first run (Pascal is slow; expect
 improvement on subsequent runs), peak CUDA usage 2.77GB allocated / 3.4GB process-wide.
 
-## Rebuilding on another machine (e.g. RTX 50xx / Blackwell)
+## Rebuilding on another machine
 
-The `.venv` is **not portable** — cu121 wheels have no sm_120 kernels, so torch
-there would not even see the GPU. Everything else (repo patches, scripts, model
-weights) carries over. On the new machine (needs NVIDIA driver >= 570 for Blackwell):
+The `.venv` is **not portable**: each PyTorch build has GPU code for a fixed range of GPU
+generations, and no single build covers both the P600 and the RTX 5060. Everything else
+(repo patches, scripts, model weights) carries over. `./local_setup.sh` picks the build
+from the GPU's compute capability (`nvidia-smi`); `./local_setup.sh --dry-run` shows the
+choice without installing anything, and `TORCH_INDEX=<url>` overrides it:
+
+| GPU (compute capability) | PyTorch 2.11.0 build | NVIDIA driver |
+|---|---|---|
+| Maxwell, Pascal, Volta (5.0–7.0): GTX 9xx/10xx, Quadro P600, Titan V | `+cu126`, the last CUDA build with kernels for them | 525 to 580 (the 580 series is their last) |
+| Turing to Hopper (7.5–9.0): RTX 20xx/30xx/40xx, T4, A100 | `+cu128` (`+cu126` works too) | 525 or newer |
+| Blackwell (10.0, 12.0): RTX 50xx | `+cu128` | 570 or newer |
+| Kepler and older (below 5.0) | none: the script stops | – |
+| no NVIDIA GPU | `+cpu` (slow) | – |
+
+Checked on 2026-12-16 by installing the builds: `+cu126` has kernels for sm_50 to sm_90
+(sm_60 covers the P600's 6.1), `+cu128` for sm_75 to sm_120. With a build that lacks
+kernels for the GPU, torch still lists the GPU and fails only at the first operation
+("no kernel image is available"), so the script's verify step runs one and stops with a
+clear message. The CPU build passed the smoke test about 8× slower than real time (on
+this laptop's CPU). On the new machine:
 
 ```sh
 # 1. Copy the repo from the old machine (or git clone --recursive if you have a remote).
@@ -242,7 +259,7 @@ cd ~/Projects/CosyVoice
 ./local_setup.sh
 
 # 3. Use it:
-./speak.py "Blackwell test"
+./speak.py "Setup test"
 ```
 
 Verified 2026-12-14 on an RTX 5060 Laptop GPU (Blackwell sm_120, 8GB, driver 620):
@@ -258,9 +275,12 @@ Why `local_setup.sh` is more than `pip install -r requirements.txt` (each of the
 the earlier manual recipe):
 - **torch first, then pinned**: `openai-whisper==20231117` declares `triton<3`, so resolving
   requirements.txt pulls torch back to 2.3.1 (no Blackwell kernels). The script installs
-  torch from the cu128 index first, constrains everything else to it and overrides
-  whisper's triton cap — CosyVoice only uses whisper's mel features and tokenizer, never
-  its triton kernels. `uv pip check` still reports that whisper/triton mismatch: expected.
+  torch from the chosen index first, pinned to the exact build (`2.11.0+cu126`: a plain
+  `==2.11.0` is satisfied by a build for another GPU, so a re-run would keep that one),
+  constrains everything else to it and overrides whisper's triton cap — CosyVoice only
+  uses whisper's mel features and tokenizer, never its triton kernels. `uv pip check`
+  still reports that whisper/triton mismatch: expected. (The CPU build has no triton, so
+  whisper installs its own, unused one.)
 - **`setuptools<82` for sdist builds**: whisper's `setup.py` imports `pkg_resources`, which
   setuptools >= 82 removed (`No module named 'pkg_resources'`). There is no `pkg_resources`
   package to install; constraining the build environment is the fix.
