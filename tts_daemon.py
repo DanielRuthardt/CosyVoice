@@ -11,10 +11,15 @@ Streaming needs a GPU that generates audio faster than it plays: the warm-up syn
 measures that, and only then does /health offer streaming (clients use /tts otherwise).
 $TTS_STREAM=on|off overrides the measurement on a GPU (default auto); a CPU never streams.
 
-    GET  /health      status, device, sample rate, streaming support, measured speed (rtf)
-    POST /tts         {"text", "speed"?, "prompt_path"?, "prompt_text"?} -> complete WAV (16-bit PCM)
+    GET  /health      status, device, sample rate, streaming support, measured speed (rtf), busy
+    POST /tts         {"text", "speed"?, "prompt_path"?, "prompt_text"?, "request_id"?}
+                      -> complete WAV (16-bit PCM)
     POST /tts/stream  same request -> raw 16-bit little-endian mono PCM (rate in X-Sample-Rate),
                       sent while it is generated, so playback can start after the first chunk
+    POST /cancel      {"request_id"} -> stops that request (also if it has not arrived yet)
+
+A request also stops when its client goes away. Stopping is immediate while the model still
+generates speech tokens; otherwise the audio of the current sentence is finished first.
 
 Voices (prompt audio + transcript) are prepared once and cached - the default one at startup -
 instead of re-analysing the prompt audio for every sentence. Text is prepared per language
@@ -27,12 +32,14 @@ when the daemon is not running.
 import collections
 import io
 import itertools
+import logging
 import os
 import queue
 import sys
 import threading
 import time
 import traceback
+import wave
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -47,7 +54,7 @@ sys.path.insert(0, REPO_DIR)
 import anyio
 import soundfile as sf
 import torch
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
@@ -72,6 +79,8 @@ app = FastAPI(title='CosyVoice TTS daemon')
 state = {'model': None, 'lock': threading.Lock(), 'load_seconds': None, 'rtf': None, 'streaming': False}
 voices = collections.OrderedDict()  # (path, mtime, size, transcript) -> zero-shot speaker id
 voice_ids = itertools.count()
+running = {}  # request_id -> stop event, for requests in progress (event loop thread only)
+cancelled_early = collections.deque(maxlen=64)  # /cancel for ids not seen (yet): may still arrive
 
 
 class TTSRequest(BaseModel):
@@ -80,6 +89,11 @@ class TTSRequest(BaseModel):
     # optional server-local paths (client and daemon run on the same machine)
     prompt_path: str | None = None
     prompt_text: str | None = None
+    request_id: str | None = None  # lets POST /cancel stop this request
+
+
+class CancelRequest(BaseModel):
+    request_id: str
 
 
 def voice_for(model, prompt_path, prompt_text):
@@ -151,6 +165,7 @@ def health():
             'cuda': torch.cuda.is_available(),
             'streaming': state['streaming'],
             'rtf': round(state['rtf'], 2) if state['rtf'] is not None else None,
+            'busy': state['lock'].locked(),  # synthesizing right now
             'sample_rate': model.sample_rate if model is not None else None,
             'voices': VOICES,
             'load_seconds': round(state['load_seconds'], 1) if state['load_seconds'] else None}
@@ -176,41 +191,25 @@ def checked(req):
 
 
 def pcm16(speech, rate):
-    """Model output (1, n) float tensor -> raw 16-bit little-endian PCM, converted like /tts's WAV."""
+    """Model output (1, n) float tensor -> raw 16-bit little-endian PCM (what both endpoints send)."""
     buf = io.BytesIO()
     sf.write(buf, speech.numpy().reshape(-1), rate, format='RAW', subtype='PCM_16', endian='LITTLE')
     return buf.getvalue()
 
 
-@app.post('/tts')
-def tts(req: TTSRequest):
-    model, text, prompt, prompt_text = checked(req)
-    with state['lock']:  # model inference is single-threaded; requests queue up
-        spk_id = voice_for(model, prompt, prompt_text)
-        chunks = list(model.inference_zero_shot(text, '', '', zero_shot_spk_id=spk_id,
-                                                stream=False, speed=req.speed))
-    if not chunks:
-        raise HTTPException(500, 'model produced no audio')
-
-    # concatenate all sentence chunks into one waveform
-    speech = torch.cat([b['tts_speech'] for b in chunks], dim=1)
-    buf = io.BytesIO()
-    sf.write(buf, speech.numpy().T.squeeze(), model.sample_rate,
-             format='WAV', subtype='PCM_16')
-    return Response(content=buf.getvalue(), media_type='audio/wav')
-
-
-def stream_worker(model, text, prompt, prompt_text, speed, out, stop):
-    """Synthesize into `out` (PCM chunks, then None). Owns the model lock for the whole run, so a
-    client that disconnects cannot leave it held: on `stop` the LLM ends early, tts() finishes
-    normally (freeing its per-request state) and the remaining segments are skipped."""
+def synthesis_worker(model, text, prompt, prompt_text, speed, live, out, stop):
+    """Synthesize into `out` (PCM chunks, then None): token-level chunks for live playback,
+    else one per sentence. Owns the model lock for the whole run, so a client that goes away
+    cannot leave it held: on `stop` the LLM ends early, tts() finishes normally (freeing its
+    per-request state) and the remaining sentences are skipped."""
     try:
-        with state['lock']:
+        with state['lock']:  # model inference is single-threaded; requests queue up
             spk_id = voice_for(model, prompt, prompt_text)
-            stream = speed == 1.0  # CosyVoice changes speed only in non-streaming mode: then per sentence
+            stream = live and speed == 1.0  # CosyVoice changes speed only in non-streaming mode
             for segment in model.frontend.text_normalize(text, split=True):
                 if stop.is_set():
                     break
+                logging.info('synthesis text %s', segment)
                 model_input = model.frontend.frontend_zero_shot(segment, '', '', model.sample_rate, spk_id)
                 # stop= ends the LLM early; tts() still finishes normally and frees its per-request state
                 for chunk in model.model.tts(**model_input, stream=stream, speed=speed, stop=stop):
@@ -223,16 +222,84 @@ def stream_worker(model, text, prompt, prompt_text, speed, out, stop):
         out.put(None)
 
 
-@app.post('/tts/stream')
-async def tts_stream(req: TTSRequest):
+def start_synthesis(req, live):
+    """Validate req and start its worker; returns (model, PCM queue, stop event). POST /cancel
+    with req.request_id sets the stop event - also when the cancel came first."""
     model, text, prompt, prompt_text = checked(req)
     out, stop = queue.Queue(), threading.Event()
-    threading.Thread(target=stream_worker, args=(model, text, prompt, prompt_text, req.speed, out, stop),
+    if req.request_id:
+        if req.request_id in cancelled_early:
+            stop.set()
+        running[req.request_id] = stop
+    threading.Thread(target=synthesis_worker, args=(model, text, prompt, prompt_text, req.speed, live, out, stop),
                      daemon=True).start()
-    first = await anyio.to_thread.run_sync(out.get)  # errors before any audio become HTTP errors
-    if first is None or isinstance(first, Exception):
+    return model, out, stop
+
+
+def finished(req):
+    if req.request_id:
+        running.pop(req.request_id, None)
+
+
+async def stop_when_client_leaves(request, stop):
+    """Set `stop` once the client is gone: a killed client cannot cancel, its connection just closes."""
+    while not await request.is_disconnected():
+        await anyio.sleep(0.5)
+    stop.set()
+
+
+@app.post('/cancel')
+async def cancel(req: CancelRequest):
+    stop = running.get(req.request_id)
+    if stop is None:
+        cancelled_early.append(req.request_id)  # not here yet (or already done): stop it on arrival
+    else:
         stop.set()
-        raise HTTPException(500, f'synthesis failed: {first}' if first is not None else 'model produced no audio')
+    return {'cancelled': stop is not None}
+
+
+@app.post('/tts')
+async def tts(req: TTSRequest, request: Request):
+    model, out, stop = start_synthesis(req, live=False)
+    chunks = []
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(stop_when_client_leaves, request, stop)
+            while (item := await anyio.to_thread.run_sync(out.get, abandon_on_cancel=True)) is not None:
+                chunks.append(item)
+            tg.cancel_scope.cancel()
+    finally:
+        finished(req)
+    errors = [c for c in chunks if isinstance(c, Exception)]
+    if errors:
+        raise HTTPException(500, f'synthesis failed: {errors[0]}')
+    if stop.is_set():
+        raise HTTPException(499, 'request cancelled')
+    if not chunks:
+        raise HTTPException(500, 'model produced no audio')
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as w:  # mono 16-bit PCM, the sentences in order
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(model.sample_rate)
+        w.writeframes(b''.join(chunks))
+    return Response(content=buf.getvalue(), media_type='audio/wav')
+
+
+@app.post('/tts/stream')
+async def tts_stream(req: TTSRequest, request: Request):
+    model, out, stop = start_synthesis(req, live=True)
+    async with anyio.create_task_group() as tg:  # the response below notices leaving clients, but only
+        tg.start_soon(stop_when_client_leaves, request, stop)  # once it runs: after the first audio
+        first = await anyio.to_thread.run_sync(out.get, abandon_on_cancel=True)  # errors -> HTTP errors
+        tg.cancel_scope.cancel()
+    if first is None or isinstance(first, Exception):
+        cancelled = stop.is_set()
+        stop.set()
+        finished(req)
+        if isinstance(first, Exception):
+            raise HTTPException(500, f'synthesis failed: {first}')
+        raise HTTPException(499, 'request cancelled') if cancelled else HTTPException(500, 'model produced no audio')
 
     async def body():
         item = first
@@ -244,6 +311,7 @@ async def tts_stream(req: TTSRequest):
                 item = await anyio.to_thread.run_sync(out.get, abandon_on_cancel=True)
         finally:
             stop.set()  # done, or the client went away
+            finished(req)
 
     return StreamingResponse(body(), media_type='application/octet-stream',
                              headers={'X-Sample-Rate': str(model.sample_rate),

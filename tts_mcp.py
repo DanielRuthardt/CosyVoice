@@ -121,15 +121,22 @@ def daemon_log_tail(lines=15):
         return '(no daemon log found)'
 
 
-def synthesize(text, speed):
+def synthesize(text, speed, request_id):
     """Complete WAV (mono 16-bit PCM) from /tts - for files, where streaming gains nothing."""
     try:
-        with tts_client.request('/tts', {'text': text, 'speed': speed}) as resp:
+        with tts_client.request('/tts', {'text': text, 'speed': speed, 'request_id': request_id}) as resp:
             return resp.read()
     except tts_client.DaemonError as e:
         raise ToolError(str(e)) from None
     except (http.client.HTTPException, OSError) as e:
         raise ToolError(f'Lost the connection to the TTS daemon during synthesis: {e}') from None
+
+
+def stop_request(request_id):
+    """The call ended early (cancelled, or failed): the daemon should stop working on it. The
+    worker thread waiting for its answer cannot close the connection itself, so ask the daemon
+    instead - from a thread of its own, as this runs while the call is being cancelled."""
+    threading.Thread(target=tts_client.cancel, args=(request_id,), daemon=True).start()
 
 
 def wav_info(data):
@@ -261,10 +268,11 @@ async def speak(ctx: Context, text: Text, speed: Speed = 1.0) -> str:
     note = await ensure_daemon(ctx)
     info = await anyio.to_thread.run_sync(tts_client.health)
     cancelled = threading.Event()
+    request_id = tts_client.new_request_id()
 
     def open_speech():
-        reader, rate = tts_client.open_speech({'text': text, 'speed': speed}, info)
-        if cancelled.is_set():  # call cancelled while waiting for the first audio: tell the daemon
+        reader, rate = tts_client.open_speech({'text': text, 'speed': speed, 'request_id': request_id}, info)
+        if cancelled.is_set():  # call cancelled while waiting for the first audio
             reader.close()
         return reader, rate
 
@@ -275,12 +283,16 @@ async def speak(ctx: Context, text: Text, speed: Speed = 1.0) -> str:
         raise ToolError(str(e)) from None
     except BaseException:
         cancelled.set()
+        stop_request(request_id)  # else the daemon would finish the synthesis (on a slow GPU: minutes)
         raise
     first_audio = time.monotonic() - t0
     try:
         seconds = await play_stream(reader, rate)
+    except BaseException:
+        stop_request(request_id)  # a live stream may still be generating
+        raise
     finally:
-        reader.close()  # early close (cancelled call) makes the daemon stop after the current sentence
+        reader.close()  # closing a live stream early also makes the daemon stop
     return ' '.join(filter(None, [f'Spoke {seconds:.1f}s of audio; the first audio was ready after '
                                   f'{first_audio:.1f}s.', note]))
 
@@ -311,7 +323,12 @@ async def synthesize_to_file(
             raise ToolError(f'{path} already exists; choose a new file name.')
     note = await ensure_daemon(ctx)
     t0 = time.monotonic()
-    wav = await anyio.to_thread.run_sync(synthesize, text, speed, abandon_on_cancel=True)
+    request_id = tts_client.new_request_id()
+    try:
+        wav = await anyio.to_thread.run_sync(synthesize, text, speed, request_id, abandon_on_cancel=True)
+    except BaseException:
+        stop_request(request_id)
+        raise
     synthesis = time.monotonic() - t0
     try:
         with open(path, 'xb') as f:  # exclusive create: never overwrites, even in a race

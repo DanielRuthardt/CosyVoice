@@ -86,7 +86,15 @@ seconds per audio second), and the daemon offers streaming only up to 0.8. Measu
 5060 0.24, this laptop's CPU 6.2; the P600 needed ~7.6 on a first run with the original
 code. Slower devices get the complete WAV: speech starts later, but without gaps.
 `TTS_STREAM=on|off ./tts_daemon.sh restart` overrides the measurement on a GPU; a CPU never
-streams. A client that disconnects stops the generation within a second.
+streams.
+
+A request stops early when it is cancelled (`POST /cancel` with the `request_id` it was sent
+with; the MCP server does that when a call is interrupted) or when its client goes away (a
+killed process, Ctrl-C): at once while the model still generates speech tokens, otherwise
+after the audio of the current sentence. Without that, a slow device would finish a
+cancelled text for nobody before the next request got its turn — on this laptop's CPU 1 to
+2 minutes for the four sentences of the long test text. `/health` shows `busy` while it
+synthesizes.
 
 ### Speech helper (`speak.py`) — recommended for everyday use
 
@@ -137,7 +145,7 @@ small copy of the server (stdio, no torch), and all copies share the one daemon:
 - The daemon stays loaded after the agent exits; later calls from any agent reuse it.
   `./tts_daemon.sh stop` frees the VRAM.
 - Speech from several agents is queued, never overlapping. Interrupting a call, or
-  quitting the agent, stops its playback.
+  quitting the agent, stops its playback and the daemon's work on it.
 
 Register it once per client, as a stdio server with the absolute path (run from the repo):
 

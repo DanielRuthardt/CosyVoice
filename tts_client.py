@@ -22,6 +22,7 @@ import shlex
 import shutil
 import urllib.error
 import urllib.request
+import uuid
 import wave
 
 DAEMON_URL = 'http://127.0.0.1:{}'.format(os.environ.get('TTS_PORT', '50777'))
@@ -95,6 +96,19 @@ def request(path, payload, timeout=1800):
         raise DaemonError(f'The TTS daemon rejected the request (HTTP {e.code}): {detail}') from None
     except OSError as e:
         raise DaemonError(f'Cannot reach the TTS daemon: {e}') from None
+
+
+def new_request_id():
+    """For a request's "request_id": cancel() can then stop it."""
+    return uuid.uuid4().hex
+
+
+def cancel(request_id):
+    """Ask the daemon to stop a request (best effort: errors are ignored). Needed where a waiting
+    client cannot simply close its connection - the daemon stops a request whose client goes away."""
+    with contextlib.suppress(DaemonError, OSError, http.client.HTTPException):
+        with request('/cancel', {'request_id': request_id}, timeout=10) as resp:
+            resp.read()
 
 
 def open_speech(payload, info=None):
