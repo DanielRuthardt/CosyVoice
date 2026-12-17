@@ -3,14 +3,17 @@
 This checkout adds a local text-to-speech setup to upstream Fun-CosyVoice3. It started on
 2026-12-13 on a Quadro P600 (Pascal, 4GB) and has run on an RTX 5060 Laptop GPU
 (Blackwell, 8GB) since 2026-12-14. `./local_setup.sh` builds the environment for the GPU
-it finds, from Maxwell to Blackwell, or CPU-only (see
-[Rebuilding on another machine](#rebuilding-on-another-machine)). The current state is
-tested on the RTX 5060 only.
+it finds: NVIDIA from Maxwell to Blackwell through CUDA, other GPUs (AMD, Intel) through
+Vulkan, else the CPU (see [Rebuilding on another machine](#rebuilding-on-another-machine)).
+The current state is tested on the RTX 5060 only, the Vulkan backend through NVIDIA's
+Vulkan driver: it has not run on an AMD or Intel card yet.
 
 What it adds:
 - `local_setup.sh`: one-step, re-runnable environment build (venvs, model download, checks)
 - `tts_daemon.py`, `tts_daemon.sh`: keep the model loaded; speech is streamed on GPUs fast
   enough for it
+- `tts_vulkan.py`: the Vulkan backend, for GPUs without CUDA (see
+  [Vulkan backend](#vulkan-backend-amd-intel-and-other-gpus-without-cuda))
 - `speak.py`: speech from the command line; `tts_mcp.py`: MCP server, so agents can speak
 - `voices/`: a British English and an Austrian German voice, chosen by the text's language
 - `tts_text.py`: rewrites the numbers the model misreads, per language
@@ -19,17 +22,20 @@ What it adds:
 
 ## Environment
 
-- Python 3.10 venvs, created with `uv` (the system Python is too new): `.venv/` for the TTS
-  stack, `.venv-mcp/` for the MCP server
+- Python 3.12 venvs, created with `uv`: `.venv/` for the TTS stack, `.venv-mcp/` for the
+  MCP server. The Vulkan backend's packages need 3.11 or newer, and 3.10 (used until
+  2026-12-17) reached its end of life in October 2026; both give the same speech tokens.
 - PyTorch 2.11.0 in the build for the GPU: `+cu126` (Maxwell, Pascal, Volta), `+cu128`
   (Turing to Blackwell) or `+cpu`, picked by `local_setup.sh`. The original P600 venv had
   2.3.1+cu121.
-- ONNX Runtime: **CPU build** (`onnxruntime==1.18.0`); it only analyses voice prompts. The
-  GPU build needs a system cuDNN 9, which clashed with the cuDNN 8 bundled with the original
-  torch. Provider-selection patches in `cosyvoice/cli/frontend.py` and
+- ONNX Runtime: **CPU build** 1.32.0 (requirements.txt: 1.18.0) plus its WebGPU plugin
+  (`onnxruntime-ep-webgpu` 0.6.0) for the Vulkan backend. With CUDA, it only analyses voice
+  prompts. Its CUDA build needs a system cuDNN 9, which clashed with the cuDNN 8 bundled with
+  the original torch. Provider-selection patches in `cosyvoice/cli/frontend.py` and
   `cosyvoice/utils/onnx.py` make this safe.
 - Skipped from `requirements.txt`: `deepspeed` (training only), `tensorrt-cu12*`
-  (deployment only, and TRT 10 doesn't support Pascal anyway).
+  (deployment only, and TRT 10 doesn't support Pascal anyway), `grpcio` (only for the gRPC
+  example server; 1.57 does not build on Python 3.12).
 
 ## Model
 
@@ -78,15 +84,21 @@ Voices (prompt audio + transcript) are analysed once and then cached, the defaul
 startup; a short warm-up synthesis at startup takes the one-time CUDA warm-up (~2 s), so
 even the first request is fast.
 
+`TTS_BACKEND` picks where the model runs: `cuda` (also PyTorch's ROCm builds), `vulkan`
+(see [Vulkan backend](#vulkan-backend-amd-intel-and-other-gpus-without-cuda)), `cpu`, or
+`auto` (default): CUDA if PyTorch sees a GPU, else Vulkan if `local_setup.sh` set it up,
+else the CPU. `/health` reports `backend` and `device`. A venv built elsewhere
+(`VENV=... ./local_setup.sh`) runs the daemon and `speak.py` with `TTS_VENV=...`.
+
 Besides `/tts` (a complete WAV), `/tts/stream` sends raw 16-bit PCM while it is generated:
 `speak.py` and the MCP server pipe it straight into the player, so speech starts after
 ~0.6 s instead of after the whole text. That needs a device that generates faster than it
 plays. The warm-up synthesis measures this (`rtf` in the log and in `/health`: synthesis
 seconds per audio second), and the daemon offers streaming only up to 0.8. Measured: RTX
-5060 0.24, this laptop's CPU 6.2; the P600 needed ~7.6 on a first run with the original
-code. Slower devices get the complete WAV: speech starts later, but without gaps.
-`TTS_STREAM=on|off ./tts_daemon.sh restart` overrides the measurement on a GPU; a CPU never
-streams.
+5060 0.24 with CUDA, 0.87–1.27 through Vulkan, this laptop's CPU 6.2; the P600 needed ~7.6
+on a first run with the original code. Slower devices get the complete WAV: speech starts
+later, but without gaps. `TTS_STREAM=on|off ./tts_daemon.sh restart` overrides the
+measurement on a GPU; a CPU never streams.
 
 A request stops early when it is cancelled (`POST /cancel` with the `request_id` it was sent
 with; the MCP server does that when a call is interrupted) or when its client goes away (a
@@ -123,15 +135,62 @@ Note: without the daemon, each invocation loads the model (P600 ~1 minute, RTX 5
 ~10 s) — in interactive mode you pay it once, and the daemon above removes that cost
 entirely.
 
-Device selection (`--device auto|cpu|cuda`, default `auto`):
-`auto` uses the daemon when running, else GPU if available; `cpu`/`cuda` force a
-local load on that device (bypassing the daemon). `--gpu N` picks the local CUDA
-device index. The daemon's own device is fixed at its startup — to run it on a
-specific GPU: `CUDA_VISIBLE_DEVICES=1 ./tts_daemon.sh start`.
+Device selection (`--device auto|cpu|cuda|vulkan`, default `auto`):
+`auto` uses the daemon when running, else the best local backend (CUDA, else Vulkan, else
+the CPU); `cpu`/`cuda`/`vulkan` force a local load with that backend (bypassing the
+daemon). `--gpu N` picks the local CUDA device index. The daemon's own device is fixed at
+its startup — to run it on a specific GPU: `CUDA_VISIBLE_DEVICES=1 ./tts_daemon.sh start`
+(Vulkan: `TTS_VULKAN_ADAPTER`, see below).
 
-Backend note: this stack is CUDA-only for GPU work (PyTorch's Vulkan backend was
-unmaintained and never covered CosyVoice's ops; ONNX Runtime has no official
-Vulkan EP). CPU always works as a fallback.
+### Vulkan backend (AMD, Intel and other GPUs without CUDA)
+
+Without CUDA, `tts_vulkan.py` runs the two networks that take 94% of the CPU's time (the
+LLM's Qwen2 decoder stack 45%, the flow-matching estimator 49%) on any GPU with a Vulkan
+driver: ONNX Runtime's WebGPU plugin (`onnxruntime-ep-webgpu`) drives it through Dawn,
+Google's WebGPU implementation, on Vulkan — Mesa's RADV for AMD cards. The LLM runs with
+int8 weights (built by onnxruntime-genai's model builder) and keeps its KV cache on the GPU;
+the estimator runs in fp16. Everything else stays in PyTorch on the CPU: the text
+frontend, sampling, embeddings, the flow's encoder and the HiFT vocoder. Chosen over ROCm,
+whose support list (ROCm 7.2) leaves out the Radeon RX 6000 cards: PyTorch's ROCm build
+has kernels for the RX 6800 (gfx1030), but the RX 6600 XT (gfx1032) runs only with
+`HSA_OVERRIDE_GFX_VERSION=10.3.0`, with crashes reported, and the wheel is 6 GB. A ROCm
+build still works where ROCm does (`TORCH_INDEX=https://download.pytorch.org/whl/rocm7.2`),
+as the `cuda` backend.
+
+`./local_setup.sh` sets it up on machines without an NVIDIA GPU: PyTorch's CPU build, and,
+if Vulkan finds a discrete GPU, the ONNX export (about 40 s, 1 GB in
+`pretrained_models/Fun-CosyVoice3-0.5B/vulkan/`, made again when the model's files change)
+and a check of the GPU's results. It needs the Vulkan loader and a driver (Debian/Ubuntu:
+`sudo apt install libvulkan1 mesa-vulkan-drivers`). By hand:
+
+```sh
+./tts_vulkan.py devices   # Vulkan's devices and the one the backend uses
+./tts_vulkan.py export    # the ONNX files, for pretrained_models/Fun-CosyVoice3-0.5B or a given model dir
+./tts_vulkan.py check     # the GPU's results against PyTorch's on the CPU, and its speed; fails if they differ
+```
+
+The first discrete GPU is used, counted the way Dawn counts adapters (discrete GPUs, then
+integrated ones, then CPU renderers like llvmpipe); `TTS_VULKAN_ADAPTER=N` picks adapter N
+from the `devices` list. Integrated GPUs only on request: this laptop's (Intel Arrow Lake)
+was slower than its CPU. ONNX Runtime's own device list is not used for the choice: it
+calls only NVIDIA GPUs discrete.
+
+Measured on the RTX 5060 Laptop GPU through Vulkan (2026-12-17; no AMD card was at hand):
+
+| | Vulkan | CUDA (fp16) | CPU (Core Ultra 7 255HX) |
+|---|---|---|---|
+| LLM, per speech token | 5.9 ms (4.9 ms on the GPU) | 6.8 ms | 131 ms |
+| synthesis RTF, warm daemon, 4–17 s of speech | 0.49–0.66 | 0.22–0.25 | 6.2–12.6 |
+| streaming | off (warm-up RTF 0.87–1.27) | on | off |
+
+Of 9.8 s of speech (RTF 0.59), the LLM took 1.4 s, the flow 2.1 s (1.9 s of it the
+estimator on the GPU) and the HiFT vocoder 1.6–1.8 s on the CPU. Against PyTorch fp32, the
+estimator differs by 0.0055 (relative) and the int8 LLM picks the same top speech token in
+99% of the steps of a real generation — the rest is rounding, but enough that a given seed
+gives different speech than with CUDA. The MCP end-to-end suite passes on it (23/23, with
+`--cold` 27/27). For tests on an NVIDIA machine: a CPU-build venv
+(`VENV=.venv-vulkan TORCH_INDEX=https://download.pytorch.org/whl/cpu ./local_setup.sh`),
+then `TTS_VENV=.venv-vulkan ./tts_daemon.sh restart`.
 
 ### MCP server for agents (`tts_mcp.py`)
 
@@ -223,7 +282,9 @@ without the fp16 weight compression used on the P600:
 
 Note: CV3 zero-shot needs the `You are a helpful assistant.<|endofprompt|>` prefix
 in the prompt transcript (already in speak.py's default); older models take the
-plain transcript via `--prompt-text`.
+plain transcript via `--prompt-text`. The Vulkan backend handles Fun-CosyVoice3 models
+only (Qwen2 LLM, DiT flow; `./tts_vulkan.py export DIR` once per model); there, other
+models run on the CPU.
 
 Moving to another machine: rebuild the venv with `./local_setup.sh`, which picks the
 PyTorch build for that GPU (see "Rebuilding on another machine"). The fp16 compression
@@ -265,7 +326,7 @@ choice without installing anything, and `TORCH_INDEX=<url>` overrides it:
 | Turing to Hopper (7.5–9.0): RTX 20xx/30xx/40xx, T4, A100 | `+cu128` (`+cu126` works too) | 525 or newer |
 | Blackwell (10.0, 12.0): RTX 50xx | `+cu128` | 570 or newer |
 | Kepler and older (below 5.0) | none: the script stops | – |
-| no NVIDIA GPU | `+cpu` (slow) | – |
+| no NVIDIA GPU | `+cpu`, plus the [Vulkan backend](#vulkan-backend-amd-intel-and-other-gpus-without-cuda) if Vulkan finds a discrete GPU (AMD, Intel); else the CPU alone (slow) | – (Vulkan: Mesa or the vendor's driver) |
 
 Checked on 2026-12-16 by installing the builds: `+cu126` has kernels for sm_50 to sm_90
 (sm_60 covers the P600's 6.1), `+cu128` for sm_75 to sm_120. With a build that lacks
@@ -283,7 +344,8 @@ cd ~/Projects/CosyVoice
 
 # 2. Build the venv, fetch the model if missing (from HuggingFace), run a smoke test.
 #    Idempotent; ~1-2 min with a warm uv cache. Needs `uv` on PATH — the devbox
-#    shell provides it (devbox.json, auto-loaded by direnv via .envrc).
+#    shell provides it (devbox.json, auto-loaded by direnv via .envrc). Without an NVIDIA
+#    GPU it also sets up the Vulkan backend (needs libvulkan1 and mesa-vulkan-drivers).
 ./local_setup.sh
 
 # 3. Use it:
@@ -307,8 +369,13 @@ the earlier manual recipe):
   `==2.11.0` is satisfied by a build for another GPU, so a re-run would keep that one),
   constrains everything else to it and overrides whisper's triton cap — CosyVoice only
   uses whisper's mel features and tokenizer, never its triton kernels. `uv pip check`
-  still reports that whisper/triton mismatch: expected. (The CPU build has no triton, so
-  whisper installs its own, unused one.)
+  still reports that whisper/triton mismatch: expected. Builds without triton (CPU, ROCm)
+  keep whisper's out: with its triton 2, importing transformers fails ("No module named
+  'triton.backends'").
+- **onnxruntime 1.32 and protobuf 4.25.9**: requirements.txt pins onnxruntime 1.18 and
+  protobuf 4.25; the Vulkan backend's WebGPU plugin needs onnxruntime 1.24.4 or newer, and
+  that needs protobuf 4.25.8 or newer. With either onnxruntime, the CUDA path gives the same
+  speech tokens.
 - **`setuptools<82` for sdist builds**: whisper's `setup.py` imports `pkg_resources`, which
   setuptools >= 82 removed (`No module named 'pkg_resources'`). There is no `pkg_resources`
   package to install; constraining the build environment is the fix.
@@ -343,10 +410,12 @@ Notes:
 .venv-mcp/bin/python tests/e2e_mcp.py               # MCP server end to end; needs the daemon running
 .venv-mcp/bin/python tests/e2e_mcp.py --cold        # also the autostart: stops the daemon first
 .venv/bin/python tests/tokens_check.py save|compare FILE   # around a change to the model code
+./tts_vulkan.py check                               # Vulkan backend: the GPU's results against PyTorch's
 ```
 
 - **Unit tests**: the number rules of `tts_text.py` (also that the patched frontend leaves
-  prepared text intact) and the daemon's streaming decision.
+  prepared text intact), the daemon's streaming decision, and the Vulkan backend's choice
+  of GPU (Dawn's numbering, integrated GPUs only on request) and model checks.
 - **`e2e_mcp.py`** drives `tts_mcp.py` with the official MCP SDK client against the real
   daemon, with both handshakes. Audio goes to `tests/fake_player.py`, which stays silent
   and logs what it received. Checked: speech in both languages arrives complete; WAV
@@ -356,8 +425,8 @@ Notes:
   the daemon's work too. With `--cold`: `lazy`, `eager` and `off` autostart, with
   progress while the model loads — afterwards the daemon runs with default settings.
   Waits scale with the measured speed (`rtf`), so slow devices pass as well: 34 s on the
-  RTX 5060, 5½ minutes on this laptop's CPU (RTF 6.5–8.6, so without streaming).
-  Exit status 1 if a check failed.
+  RTX 5060, 59 s through Vulkan, 5½ minutes on this laptop's CPU (RTF 6.5–8.6, so without
+  streaming). Exit status 1 if a check failed.
 - **`tokens_check.py`**: run `save` before and `compare` after a change to the model code
   (a speed patch, say), on the same machine: the speech tokens of fixed texts and seeds
   must stay identical. They depend on the GPU and the PyTorch build, so a saved file is
