@@ -15,7 +15,8 @@ What it adds:
 - `tts_vulkan.py`: the Vulkan backend, for GPUs without CUDA (see
   [Vulkan backend](#vulkan-backend-amd-intel-and-other-gpus-without-cuda))
 - `speak.py`: speech from the command line; `tts_mcp.py`: MCP server, so agents can speak
-  (a spoken summary of each turn, unless turned off)
+  (a spoken summary of each turn, unless turned off); `opencode-plugin/`: `/speech off|on`
+  per OpenCode session
 - `voices/`: a British English and an Austrian German voice, chosen by the text's language
 - `tts_text.py`: rewrites the numbers the model misreads, per language
 - patches to upstream code, each marked `# local patch:` (listed under [Git](#git))
@@ -221,7 +222,8 @@ short sentences, active voice, one fact per sentence, the result first, then wha
 must do or decide; numbers as words; the language of the conversation. Listeners cannot
 re-read, so short, unambiguous sentences work better than the written answer read aloud.
 Progress notes only on request; subagents do not speak. `TTS_MCP_SUMMARIES=off` leaves this
-out, and the agent speaks only when asked to.
+out, and the agent speaks only when asked to. In OpenCode, `/speech off` turns it off for
+one session (see below).
 
 Register it once per client, as a stdio server with the absolute path (run from the repo):
 
@@ -246,6 +248,49 @@ handshake and the stateless 2026-07-28 revision. Settings are environment variab
 
 The first call after a reboot waits while the daemon loads the model (10–20 s); the MCP
 server reports progress meanwhile.
+
+### Turning speech off per session in OpenCode (`/speech`)
+
+Spoken summaries are on in every session. The OpenCode plugin in `opencode-plugin/` adds a
+command to turn them off for one session:
+
+```text
+/speech off    no speech in this session
+/speech on     speech again
+/speech        toggle (in the TUI: type "/speech " with a space, or press Enter twice)
+```
+
+A toast confirms the new state ("Spoken summaries are now off in this session."). Off is
+stored with the session, and new sessions start with speech on. It means:
+
+- a session permission rule denies the `tts_*` tools: OpenCode hides them from the agent and
+  drops the MCP server's instructions with the summary rule from its prompt; subagent
+  sessions started later inherit the rule
+- a session instruction entry tells the agent that speech is off, and that `/speech on`
+  turns it on again
+
+The plugin has a server part (`index.ts`: the command, which works in every OpenCode client)
+and a TUI part (`tui.ts`: the toast; OpenCode has no API for a server plugin to show one, so
+the command stamps the session's metadata and the TUI reacts to that). Global configuration
+(`~/.config/opencode/opencode.json`), next to the `tts` MCP server:
+
+```jsonc
+{
+  "plugins": ["/path/to/CosyVoice/opencode-plugin"],
+  // with another MCP server name: { "package": "/path/to/CosyVoice/opencode-plugin", "options": { "server": "voice" } }
+  "agents": {  // subagents never speak, even when their parent session does
+    "general": { "permissions": [{ "action": "tts_*", "resource": "*", "effect": "deny" }] },
+    "explore": { "permissions": [{ "action": "tts_*", "resource": "*", "effect": "deny" }] }
+  }
+}
+```
+
+OpenCode loads the plugin on save; `opencode plugin list` shows it as `cosyvoice.speech`.
+Checked on 2026-12-17 with OpenCode 2.5.1: through the API, `/speech off`, `OFF` again,
+toggling and `on` set and clear the rule and the entry, and a wrong argument is refused; in
+the TUI, all four messages appear; with speech off, the session's model context
+(`/api/experimental/session/<id>/context/raw`) lacks the MCP server's instructions and the
+`tts` tools, and contains the note instead.
 
 ### Numbers
 
