@@ -8,7 +8,7 @@
  *   /speech on           speech again
  *   /speech              toggle
  *   /speech name         which name this session speaks as
- *   /speech name Ida     speak as Ida;  /speech name auto: the automatic name again
+ *   /speech name Max     speak as Max;  /speech name auto: the automatic name again
  * Off means two things, both stored with the session (new sessions start with speech on):
  * - a session permission rule denies the server's tools (`tts_*`), so the agent cannot speak;
  *   subagent sessions started later inherit it
@@ -18,8 +18,8 @@
  * Every run stamps the session's metadata with a message, which the TUI part (tui.ts) shows.
  *
  * Introductions: at the first prompt of a session, and at the first one after a break of
- * `introduceAfter` hours (default 3), the session's speaker introduces itself at once - "Hey, Ida
- * here, working on CosyVoice." or "Hey, Ida here again, ..." - with a toast naming it, so that
+ * `introduceAfter` hours (default 3), the session's speaker introduces itself at once - "Hey, Max
+ * here, working on CosyVoice." or "Hey, Max here again, ..." - with a toast naming it, so that
  * you know which window is who. Not in subagent sessions, nor where speech is off; the agent's
  * first summary then goes without the name. It runs `tts_mcp.py --introduce` from this checkout,
  * in the session's directory; its errors go to .daemon/introductions.log.

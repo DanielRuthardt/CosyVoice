@@ -335,12 +335,18 @@ def speech_order():
     return _order[0]
 
 
+def name_pool(info):
+    """The nicknames that fit the daemon's voices (`info`: its /health answer): male names for
+    male voices, and so on - see tts_speaker.names_for."""
+    return tts_speaker.names_for(tts_client.voice_gender(v) for v in tts_client.voices_in_use(info))
+
+
 class Announcement:
     """This speech's announcement of its speaker ("Hey, Otto here, working on CosyVoice.")."""
 
-    def __init__(self, key, text):
+    def __init__(self, key, text, info):
         self.key = key
-        self.name = SPEAKERS.name(key)
+        self.name = SPEAKERS.name(key, name_pool(info))
         self.text = tts_speaker.announcement(self.name, PROJECT, tts_client.language(text))
 
     async def due(self):
@@ -371,7 +377,7 @@ async def say(text, speed, key, ctx=None):
         info = await anyio.to_thread.run_sync(tts_client.health)
         announcement = prepended = None
         if ANNOUNCE != 'off':
-            announcement = await anyio.to_thread.run_sync(Announcement, key, text)
+            announcement = await anyio.to_thread.run_sync(Announcement, key, text, info)
             # due now: one utterance, which sounds natural (stays due: this speaker's speech is
             # serialized here, and only another speaker's turn or time can change the answer)
             prepended = await announcement.due()
@@ -525,18 +531,18 @@ async def introduce(key, name, text):
 
 
 def introduce_command(argv):
-    """tts_mcp.py --introduce SESSION_ID [--again] [--sample TEXT]: say "Hey, Ida here, working on
+    """tts_mcp.py --introduce SESSION_ID [--again] [--sample TEXT]: say "Hey, Max here, working on
     <project>." for that session now (the project: the working directory). opencode-plugin/ runs
     it at the first prompt of a session, and after a break. Prints the name first, then what it
     said; a line on stderr records it (the plugin appends stderr to .daemon/introductions.log)."""
     import argparse
     parser = argparse.ArgumentParser(prog='tts_mcp.py --introduce', description=introduce_command.__doc__)
     parser.add_argument('--introduce', metavar='SESSION_ID', required=True)
-    parser.add_argument('--again', action='store_true', help='back after a break: "Hey, Ida here again, ..."')
+    parser.add_argument('--again', action='store_true', help='back after a break: "Hey, Max here again, ..."')
     parser.add_argument('--sample', default='', help="some text in the session's language (default: English)")
     args = parser.parse_args(argv)
     key = tts_speaker.speaker_key(args.introduce)
-    name = SPEAKERS.name(key)
+    name = SPEAKERS.name(key, name_pool(tts_client.health()))  # no daemon yet: the voices configured here
     print(name, flush=True)
     text = tts_speaker.announcement(name, PROJECT, tts_client.language(args.sample), again=args.again)
     try:

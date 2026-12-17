@@ -4,6 +4,11 @@ Reference clips for CosyVoice3 zero-shot voice cloning. A voice is a clip of cle
 from one speaker, `<name>.flac` (or `.wav`), ideally 3–10 s, plus `<name>.txt` holding its
 exact transcript; the model continues in that voice, accent included. CosyVoice3's
 `You are a helpful assistant.<|endofprompt|>` prefix is added in code (`tts_client.voice()`).
+`<name>.json` describes the voice: `{"gender": "male"}` (`female`, or `neutral`; the
+attribute SSML selects voices by). The MCP server names agents to fit it - "Hey, Otto here"
+in a male voice, female names for female voices, gender-neutral ones for a mix
+(`tts_speaker.py`). Without the file, a `_male` or `_female` name suffix counts; else the
+gender is unknown, and the names are neutral.
 
 Text without an explicit voice is spoken by language (`tts_client.voice_for_text()`, a
 word-list heuristic): German text by `TTS_VOICE_DE` (default `austrian_male`; empty turns
@@ -24,7 +29,8 @@ framed clip (median of 5 runs each; the upstream Chinese prompt is framed the sa
 
 To add a voice: pick a quiet recording without music or reverb (the model copies background
 noise too), cut 3–10 s of continuous speech, keep its level around −18 dBFS, frame it with
-~0.3 s of digital silence, and write the transcript word for word.
+~0.3 s of digital silence, write the transcript word for word, and give the speaker's
+gender in `<name>.json`.
 
 ## Attribution
 

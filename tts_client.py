@@ -68,6 +68,26 @@ def voice(name=DEFAULT_VOICE):
         return audio, CV3_PROMPT_PREFIX + f.read().strip()
 
 
+def voice_gender(name):
+    """'male', 'female' or None (unknown, or 'neutral') for voices/<name>: from <name>.json
+    ({"gender": ...}, the attribute SSML selects voices by), else from a _male/_female suffix."""
+    try:
+        with open(os.path.join(VOICES_DIR, name + '.json'), encoding='utf-8') as f:
+            gender = json.load(f).get('gender')
+        if gender in ('male', 'female', 'neutral'):
+            return gender if gender != 'neutral' else None
+    except (OSError, ValueError, AttributeError):
+        pass
+    return next((g for g in ('male', 'female') if name.endswith('_' + g)), None)
+
+
+def voices_in_use(info=None):
+    """Names of the voices the daemon speaks with: default, and the one for German if set.
+    From its /health answer (`info`), else from TTS_VOICE / TTS_VOICE_DE as seen here."""
+    voices = (info or {}).get('voices') or {'default': DEFAULT_VOICE, 'de': GERMAN_VOICE}
+    return [v for v in (voices.get('default'), voices.get('de')) if v]
+
+
 class DaemonError(Exception):
     """The daemon refused a request (the message includes its reason) or could not be reached."""
 

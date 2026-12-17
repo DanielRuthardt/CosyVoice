@@ -53,6 +53,11 @@ def synthesis_time(audio_seconds):
     return 30 + 3 * RTF * audio_seconds
 
 
+def name_pool():
+    """The nicknames that fit the daemon's voices: male names for its two male voices."""
+    return tts_speaker.names_for(tts_client.voice_gender(v) for v in tts_client.voices_in_use(tts_client.health()))
+
+
 def server(player_log, speedup='4', **env):
     """stdio parameters for a tts_mcp.py session that plays into the fake player, in this
     checkout (the project it announces), by default without announcing speakers."""
@@ -217,8 +222,8 @@ async def test_announcements(log):
             first = await say(client, a, EN)
             name_a = re.fullmatch(r'Hey, (\w+) here, working on Cosy Voice\.', first[3] or '')
             again = await say(client, a, EN)
-            check('a new speaker is announced first: "Hey, <name> here, working on <project>."',
-                  first[0] and name_a and name_a[1] in tts_speaker.NAMES, first)
+            check('a new speaker is announced first: "Hey, <name> here, working on <project>.", '
+                  "with a name that fits the voices' gender", first[0] and name_a and name_a[1] in name_pool(), first)
             check('the same speaker right after is not announced, and its speech is shorter by the announcement',
                   again[0] and again[3] is None and first[2] - again[2] > 1, f'{first} {again}')
             os.makedirs(speakers.chosen_dir, exist_ok=True)
@@ -270,7 +275,7 @@ async def test_introduction(log):
         name = lines[0]
         ends = [e for e in events(log)[n:] if e['event'] == 'end']
         check("tts_mcp.py --introduce prints the session's name, then speaks it, in the sample's language",
-              proc.returncode == 0 and name in tts_speaker.NAMES and len(ends) == 1 and ends[0]['bytes'] / 2 / 24000 > 1
+              proc.returncode == 0 and name in name_pool() and len(ends) == 1 and ends[0]['bytes'] / 2 / 24000 > 1
               and lines[1].startswith(f'said "Hallo, hier ist wieder {name}, ich arbeite an Cosy Voice."'),
               f'{proc.returncode} {proc.stdout!r} {proc.stderr[-300:]!r} {ends}')
         async with Client(server(log, TTS_MCP_ANNOUNCE='change')) as client:

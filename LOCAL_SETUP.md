@@ -235,10 +235,13 @@ and after a change of name; never before every summary of the same agent. Detail
 - The name belongs to the agent session: OpenCode sends the session ID with each tool call
   (MCP `_meta`), so the sessions in one directory, which share one MCP server, still get
   separate names. Clients that send no ID start one server per session; the name then
-  belongs to that server process. Names come from a list of 20 first names spelled alike in
-  English and German (Otto, Ida, Emil, Greta, ...); of three takes per language, Whisper
-  heard each name right in at least five. A name stays with its session; another agent that
-  spoke in the last 12 hours never gets the same one. In OpenCode, `/speech name Ida` sets
+  belongs to that server process. Names are first names spelled alike in English and
+  German, chosen to fit the voices' gender (`voices/<name>.json`, see `voices/README.md`):
+  19 male ones (Otto, Emil, Hugo, ...) for the two male voices here, 10 female ones (Ida,
+  Greta, ...) for female voices, 10 neutral ones (Alex, Kim, Robin, ...) for a mix. Of three
+  takes per language, Whisper heard each name right in at least five. A name stays with its
+  session - unless the voices change gender, then it gets a fitting one; another agent that
+  spoke in the last 12 hours never gets the same one. In OpenCode, `/speech name Max` sets
   one (see below).
 - The project is the Git checkout of the server's working directory, else the directory, as
   it is spoken: "office-pi" → "office pi", "CosyVoice" → "Cosy Voice"; none in the home
@@ -289,12 +292,12 @@ command to turn them off for one session, and to name its speaker:
 /speech on          speech again
 /speech             toggle (in the TUI: type "/speech " with a space, or press Enter twice)
 /speech name        which name this session speaks as
-/speech name Ida    speak as Ida (letters; spaces, hyphens and apostrophes between them)
+/speech name Max    speak as Max (letters; spaces, hyphens and apostrophes between them)
 /speech name auto   the automatic name again
 ```
 
 A toast confirms each one ("Spoken summaries are now off in this session.", "This session
-now speaks as Ida."). The next speech after a new name announces it. A chosen name is a
+now speaks as Max."). The next speech after a new name announces it. A chosen name is a
 file, `.daemon/speaker-names/<session ID>`, which the MCP server reads (unused for 7 days,
 it is removed).
 
@@ -344,7 +347,9 @@ made the next speech begin "Hey, Ida here, working on Cosy Voice.", and `name au
 the automatic name back. Introductions, through the API in scratch sessions whose model
 (LM Studio, not running) fails at once, so that nothing is generated: the first prompt
 brought "Hey, Otto here, working on Cosy Voice." and the toast, a second prompt right after
-nothing; with `"introduceAfter": 0`, it brought "Hey, Ida here again, working on Cosy Voice.".
+nothing; with `"introduceAfter": 0`, it brought "Hey, Ida here again, working on Cosy Voice."
+(the names did not follow the voices' gender yet). With them, this session's "Anna" became
+"Oliver" at its next speech, which announced the new name.
 
 ### Numbers
 

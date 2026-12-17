@@ -7,9 +7,10 @@ this module (stdlib only) keeps the shared state, so that all MCP server process
 OpenCode directory or Claude Code session - agree on it.
 
 A speaker is a key: the OpenCode session ID that comes with each tool call, else "pid-<pid>"
-(a client that starts one MCP server per session). Its nickname comes from NAMES, chosen by a
-hash of the key and skipped while another recent speaker has it; the user can set one instead
-(in OpenCode: /speech name Ida).
+(a client that starts one MCP server per session). Its nickname comes from NAMES - male names
+for male voices, female for female, neutral for a mix - chosen by a hash of the key and
+skipped while another recent speaker has it; the user can set one instead (in OpenCode:
+/speech name Max).
 
 Files in the daemon's run directory (.daemon/):
     speakers.json         {"names": {key: {"name": str, "used": time}},
@@ -26,12 +27,16 @@ import os
 import re
 import time
 
-# first names spelled the same in English and German, and spoken clearly by both voices: of
-# each name's announcement, synthesized three times per language, Whisper heard the name right
-# in at least five of the six takes (2026-12-17; Lotte, Lena, Frida and Bruno did worse, and
-# Leo rhymes with Theo)
-NAMES = ('Otto', 'Ida', 'Emil', 'Greta', 'Hugo', 'Elsa', 'Felix', 'Clara', 'Oskar', 'Mia',
-         'Theo', 'Rosa', 'Paul', 'Nina', 'Max', 'Emma', 'Erik', 'Anna', 'Karl', 'Lisa')
+# First names spelled the same in English and German, by the gender of the voices in use (see
+# names_for), all spoken clearly: of each name's announcement, synthesized three times per
+# language, Whisper heard the name right in at least five of the six takes (2026-12-17; Lotte,
+# Lena, Frida and Arthur scored lower, and Leo rhymes with Theo).
+NAMES = {
+    'male': ('Otto', 'Emil', 'Hugo', 'Felix', 'Oskar', 'Theo', 'Paul', 'Max', 'Erik', 'Karl',
+             'Anton', 'Jonas', 'Simon', 'Martin', 'Adam', 'Oliver', 'Robert', 'Walter', 'Linus'),
+    'female': ('Ida', 'Greta', 'Elsa', 'Clara', 'Mia', 'Rosa', 'Nina', 'Emma', 'Anna', 'Lisa'),
+    'neutral': ('Alex', 'Kim', 'Robin', 'Sam', 'Kai', 'Toni', 'Luca', 'Mika', 'Chris', 'Charlie'),
+}
 ANNOUNCE_AFTER = 600  # seconds of silence after which the same speaker is announced again
 NAME_HELD = 12 * 3600  # a name stays with its speaker this long after it last spoke
 FORGET_AFTER = 7 * 24 * 3600  # registry entries and user-chosen names unused this long are removed
@@ -44,6 +49,13 @@ def speaker_key(session_id=None):
     if isinstance(session_id, str) and KEY.fullmatch(session_id):
         return session_id
     return f'pid-{os.getpid()}'
+
+
+def names_for(genders):
+    """The names that fit voices of these genders ('male', 'female', None for unknown): their
+    gender's list if all have the same one, else the neutral list (a mix, or an unknown)."""
+    genders = set(genders)
+    return NAMES[genders.pop()] if len(genders) == 1 and genders <= {'male', 'female'} else NAMES['neutral']
 
 
 def valid_name(name):
@@ -133,10 +145,11 @@ class Speakers:
                         names[key] = name
         return names
 
-    def name(self, key, now=None):
+    def name(self, key, pool=NAMES['neutral'], now=None):
         """This speaker's nickname: the one the user chose, else its automatic one - kept from
-        before, or a new one from NAMES that no other speaker of the last NAME_HELD seconds has.
-        The registry holds automatic names only, so dropping a choice brings the old name back."""
+        before if it is in `pool` (see names_for), else a new one from the pool that no other
+        speaker of the last NAME_HELD seconds has. The registry holds automatic names only, so
+        dropping a choice brings the old name back."""
         now = time.time() if now is None else now
         with self._state() as state:
             names = state['names']
@@ -144,12 +157,12 @@ class Speakers:
                 del names[other]
             chosen = self._chosen_names(now)
             auto = names.get(key, {}).get('name')
-            if not auto:
+            if auto not in pool:  # none yet, or one for other voices: e.g. a female name for a male voice
                 taken = {chosen.get(k) or e['name'] for k, e in names.items()
                          if k != key and now - e.get('used', 0) < NAME_HELD}
                 taken |= {n for k, n in chosen.items() if k != key}
-                start = int(hashlib.sha1(key.encode()).hexdigest(), 16) % len(NAMES)
-                ring = NAMES[start:] + NAMES[:start]
+                start = int(hashlib.sha1(key.encode()).hexdigest(), 16) % len(pool)
+                ring = pool[start:] + pool[:start]
                 auto = next((n for n in ring if n not in taken), ring[0])
             names[key] = {'name': auto, 'used': now}
             if key in chosen:  # keep the user's choice alive while it is in use
