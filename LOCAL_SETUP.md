@@ -15,6 +15,7 @@ What it adds:
 - `tts_vulkan.py`: the Vulkan backend, for GPUs without CUDA (see
   [Vulkan backend](#vulkan-backend-amd-intel-and-other-gpus-without-cuda))
 - `speak.py`: speech from the command line; `tts_mcp.py`: MCP server, so agents can speak
+  (a spoken summary of each turn, unless turned off)
 - `voices/`: a British English and an Austrian German voice, chosen by the text's language
 - `tts_text.py`: rewrites the numbers the model misreads, per language
 - patches to upstream code, each marked `# local patch:` (listed under [Git](#git))
@@ -200,15 +201,27 @@ then `TTS_VENV=.venv-vulkan ./tts_daemon.sh restart`.
 
 Gives MCP clients (OpenCode, Claude Code, ...) text-to-speech through the daemon: tool
 `speak` says text out loud (streamed on a fast GPU: playback starts after ~0.6 s) and returns once it
-has been played; `synthesize_to_file` writes a WAV instead (default: `output/mcp_*.wav`). Every agent session runs its own
+has been played, or at once with `wait=false`: the speech then plays in the background while
+the agent goes on working. `synthesize_to_file` writes a WAV instead (default: `output/mcp_*.wav`). Every agent session runs its own
 small copy of the server (stdio, no torch), and all copies share the one daemon:
 
 - No daemon running? The first tool call starts it (`tts_daemon.sh start --no-wait`, so
   concurrent agents still load only one model) and reports progress while the model loads.
 - The daemon stays loaded after the agent exits; later calls from any agent reuse it.
   `./tts_daemon.sh stop` frees the VRAM.
-- Speech from several agents is queued, never overlapping. Interrupting a call, or
-  quitting the agent, stops its playback and the daemon's work on it.
+- Speech is queued, never overlapping: an agent's own speech in call order, several agents'
+  in turns. Interrupting a call, or quitting the agent, stops its playback and the daemon's
+  work on it. Background speech has no call left to interrupt: it plays to the end, unless
+  the agent session ends. If it fails, the agent's next `speak` call says so.
+
+**Spoken summaries.** The server's instructions, which MCP clients add to the agent's system
+prompt, ask for a spoken summary at the end of each turn, with `wait=false`, in Simplified
+Technical English (ASD-STE100, the controlled language of maintenance manuals): at most three
+short sentences, active voice, one fact per sentence, the result first, then what the user
+must do or decide; numbers as words; the language of the conversation. Listeners cannot
+re-read, so short, unambiguous sentences work better than the written answer read aloud.
+Progress notes only on request; subagents do not speak. `TTS_MCP_SUMMARIES=off` leaves this
+out, and the agent speaks only when asked to.
 
 Register it once per client, as a stdio server with the absolute path (run from the repo):
 
@@ -228,6 +241,7 @@ handshake and the stateless 2026-07-28 revision. Settings are environment variab
 | `TTS_MCP_AUTOSTART` | `lazy` | `lazy`: start the daemon on first use; `eager`: as soon as an agent session starts; `off`: never |
 | `TTS_MCP_START_TIMEOUT` | `300` | seconds a call waits for the model to load |
 | `TTS_MCP_MAX_CHARS` | `2000` | longest accepted text |
+| `TTS_MCP_SUMMARIES` | `on` | `on`: the instructions ask for spoken summaries (see above); `off`: they don't |
 | `TTS_PLAYER` | `pw-play`, else `aplay` | playback command reading raw 16-bit mono PCM from stdin, `{rate}` = sample rate (shared with `speak.py`) |
 
 The first call after a reboot waits while the daemon loads the model (10–20 s); the MCP
@@ -422,15 +436,19 @@ Notes:
   of GPU (Dawn's numbering, integrated GPUs only on request) and model checks.
 - **`e2e_mcp.py`** drives `tts_mcp.py` with the official MCP SDK client against the real
   daemon, with both handshakes. Audio goes to `tests/fake_player.py`, which stays silent
-  and logs what it received. Checked: speech in both languages arrives complete; WAV
+  and logs what it received. Checked: speech in both languages arrives complete; the
+  instructions ask for spoken summaries, unless `TTS_MCP_SUMMARIES=off`; background
+  speech (`wait=false` returns at once, plays in full and before the next speech, ends
+  with its MCP session, a failure is reported by the next call); WAV
   files (format, never overwriting, path checks); argument checks; speed; two agents
   take turns; a cancelled call and a killed server stop their playback at once; a call
   cancelled during synthesis, and a client that goes away (`/tts`, `/tts/stream`), stop
   the daemon's work too. With `--cold`: `lazy`, `eager` and `off` autostart, with
   progress while the model loads — afterwards the daemon runs with default settings.
-  Waits scale with the measured speed (`rtf`), so slow devices pass as well: 34 s on the
-  RTX 5060, 59 s through Vulkan, 5½ minutes on this laptop's CPU (RTF 6.5–8.6, so without
-  streaming). Exit status 1 if a check failed.
+  Waits scale with the measured speed (`rtf`), so slow devices pass as well: 39 s on the
+  RTX 5060; with the 23 checks before background speech, 59 s through Vulkan and 5½
+  minutes on this laptop's CPU (RTF 6.5–8.6, so without streaming). Exit status 1 if a
+  check failed.
 - **`tokens_check.py`**: run `save` before and `compare` after a change to the model code
   (a speed patch, say), on the same machine: the speech tokens of fixed texts and seeds
   must stay identical. They depend on the GPU and the PyTorch build, so a saved file is

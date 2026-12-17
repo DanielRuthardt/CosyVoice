@@ -123,6 +123,17 @@ async def test_daemon_and_tools(log):
             check(f'{mode} connection: tools speak and synthesize_to_file, text required',
                   set(tools) == {'speak', 'synthesize_to_file'}
                   and all('text' in t.input_schema.get('required', []) for t in tools.values()), sorted(tools))
+            instructions = client.instructions or ''
+            check(f'{mode} connection: the instructions ask for spoken summaries in Simplified Technical English',
+                  'Spoken summaries' in instructions and 'ASD-STE100' in instructions, instructions)
+    wait = tools.get('speak') and tools['speak'].input_schema.get('properties', {}).get('wait', {})
+    check('speak takes wait, a boolean that defaults to true', wait and wait.get('type') == 'boolean'
+          and wait.get('default') is True, wait)
+    async with Client(server(log, TTS_MCP_SUMMARIES='off')) as client:
+        instructions = client.instructions or ''
+    check('TTS_MCP_SUMMARIES=off: the instructions leave the spoken summaries out',
+          instructions.startswith("Text-to-speech on the user's own computer") and 'Spoken summaries' not in instructions,
+          instructions)
 
 
 async def test_speak(log):
@@ -140,6 +151,45 @@ async def test_speak(log):
         check('speak refuses empty text', error and 'Nothing to say' in out, out)
         error, out = await call(client, 'speak', {'text': 'Far too long. ' * 30})
         check('speak refuses text over TTS_MCP_MAX_CHARS', error, out)
+
+
+async def test_background(log):
+    async with Client(server(log)) as client:
+        n = len(events(log))
+        t0 = time.monotonic()
+        error, out = await call(client, 'speak', {'text': MEDIUM, 'wait': False})
+        returned, returned_at = time.monotonic() - t0, time.time()
+        check('speak with wait=false returns at once', not error and out == 'Speaking in the background.'
+              and returned < 1, f'{out} (after {returned:.2f}s)')
+        error, out = await call(client, 'speak', {'text': EN})  # waits: plays after the background speech
+        spoke = SPOKE.match(out)
+        playbacks = {}
+        for e in events(log)[n:]:
+            playbacks.setdefault(e['pid'], {})[e['event']] = e
+        first, second = (sorted(playbacks.values(), key=lambda p: p['start']['t']) + [{}, {}])[:2]
+        check('the background speech plays in full, after the call returned, and the next speech after it',
+              not error and spoke and len(playbacks) == 2 and 'end' in first and 'end' in second
+              and returned_at < first['start']['t'] and first['end']['t'] <= second['start']['t']
+              and first['end']['bytes'] / 2 / 24000 > 2, f'{out} {events(log)[n:]}')
+
+    started = []
+    async with Client(server(log, speedup='1')) as client:  # the session ends while background speech plays
+        n = len(events(log))
+        await call(client, 'speak', {'text': MEDIUM, 'wait': False})
+        started = await wait_for(lambda: [e for e in events(log)[n:] if e['event'] == 'start'], synthesis_time(6))
+    pid = started[0]['pid'] if started else None
+    stopped = pid and await wait_for(lambda: not running(pid), 5)
+    check('background speech ends with its MCP session', stopped and not [e for e in events(log)[n:] if e['event'] == 'end'],
+          events(log)[n:] or 'playback did not start in time')
+
+    params = server(log)
+    params.env['TTS_PLAYER'] = 'false'  # a player that fails at once
+    async with Client(params) as client:
+        await call(client, 'speak', {'text': EN, 'wait': False})
+        await anyio.sleep(3 + 2 * RTF * 4)  # time to synthesize about 4 s of audio and fail; nothing reports it yet
+        error, out = await call(client, 'speak', {'text': EN, 'wait': False})
+    check('a failed background speech is reported by the next speak call',
+          not error and out.startswith('Speaking in the background. (Earlier background speech failed:'), out)
 
 
 async def test_files(log):
@@ -301,6 +351,7 @@ async def main():
         print(f'(daemon speed: RTF {RTF})')
         await test_daemon_and_tools(log)
         await test_speak(log)
+        await test_background(log)
         await test_files(log)
         await test_turns(log)
         await test_interruptions(log)

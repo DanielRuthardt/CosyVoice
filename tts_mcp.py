@@ -4,8 +4,13 @@
 Tools:
     speak               say text on this machine's speakers; on a fast GPU the audio is streamed
                         from the daemon while it is generated, so playback starts after about a
-                        second (returns when playback has finished)
+                        second. Returns when playback has finished - or at once with wait=false,
+                        and the speech plays in the background, after this server's earlier speech
     synthesize_to_file  synthesize text into a new WAV file without playing it
+
+The server's instructions ask the agent for a spoken summary at the end of each turn, in
+Simplified Technical English (ASD-STE100), with wait=false; TTS_MCP_SUMMARIES=off leaves that
+out, so the agent speaks only when asked to.
 
 Every MCP client session starts its own copy of this small stdio server (no torch, starts in
 well under a second); all copies share one keep-warm daemon (tts_daemon.py on
@@ -27,6 +32,7 @@ Environment (set in the MCP client config):
                            off: never start it; tools fail until `./tts_daemon.sh start`
     TTS_MCP_START_TIMEOUT  seconds a tool call waits for a loading daemon (default 300)
     TTS_MCP_MAX_CHARS      longest accepted text (default 2000)
+    TTS_MCP_SUMMARIES      on (default): the instructions ask for spoken summaries; off: they don't
     TTS_PLAYER             playback command reading raw 16-bit mono PCM from stdin; {rate} is
                            replaced by the sample rate (default: pw-play --raw, else aplay)
     TTS_PORT, TTS_MODEL    as for the daemon (see tts_daemon.py)
@@ -44,6 +50,7 @@ if os.path.realpath(sys.prefix) != os.path.realpath(VENV_DIR):
         sys.exit(f'tts_mcp.py: {_venv_python} is missing - run ./local_setup.sh first')
     os.execv(_venv_python, [_venv_python, os.path.abspath(__file__)] + sys.argv[1:])
 
+import asyncio
 import contextlib
 import fcntl
 import http.client
@@ -78,8 +85,11 @@ OUTPUT_DIR = os.path.join(REPO_DIR, 'output')
 AUTOSTART = os.environ.get('TTS_MCP_AUTOSTART', 'lazy')
 START_TIMEOUT = float(os.environ.get('TTS_MCP_START_TIMEOUT', '300'))
 MAX_CHARS = int(os.environ.get('TTS_MCP_MAX_CHARS', '2000'))
+SUMMARIES = os.environ.get('TTS_MCP_SUMMARIES', 'on')
 if AUTOSTART not in ('lazy', 'eager', 'off'):
     sys.exit(f'tts_mcp.py: TTS_MCP_AUTOSTART must be lazy, eager or off, not {AUTOSTART!r}')
+if SUMMARIES not in ('on', 'off'):
+    sys.exit(f'tts_mcp.py: TTS_MCP_SUMMARIES must be on or off, not {SUMMARIES!r}')
 
 log = logging.getLogger('tts_mcp')
 
@@ -145,8 +155,9 @@ def wav_info(data):
         return w.getnframes() / w.getframerate(), w.getframerate()
 
 
-async def ensure_daemon(ctx):
-    """Make sure a healthy daemon is running. Returns None if it already was, else a note."""
+async def ensure_daemon(ctx=None):
+    """Make sure a healthy daemon is running. Returns None if it already was, else a note.
+    Reports progress while the model loads through ctx, if given (background speech has none)."""
     if await anyio.to_thread.run_sync(daemon_ready):
         return None
     if AUTOSTART == 'off':
@@ -162,7 +173,8 @@ async def ensure_daemon(ctx):
         if elapsed > START_TIMEOUT:
             raise ToolError(f'The TTS model is still loading after {elapsed:.0f}s; the daemon keeps '
                             'loading in the background - try again in a minute.')
-        await ctx.report_progress(elapsed, message=f'Loading the TTS model ({elapsed:.0f}s)...')
+        if ctx is not None:
+            await ctx.report_progress(elapsed, message=f'Loading the TTS model ({elapsed:.0f}s)...')
         await anyio.sleep(1)
     return (f'(The shared TTS daemon was not running; waited {time.monotonic() - t0:.0f}s for the model '
             'to load. It stays loaded for later calls.)')
@@ -231,14 +243,24 @@ async def play_stream(reader, rate):
 
 # ---------- MCP server ----------
 
+INSTRUCTIONS = (
+    "Text-to-speech on the user's own computer (local CosyVoice model). speak() says text out loud; "
+    'synthesize_to_file() writes a WAV file instead. Write spoken text as plain sentences: no markdown, '
+    'code, file names, paths, URLs or lists. speak() returns once the speech has been played, or at once '
+    'with wait=false: the speech then plays in the background, after any earlier speech. The first call '
+    'can take a minute while the shared model loads; later calls from any agent are quick.')
+# Simplified Technical English: short, unambiguous sentences suit listening, where nothing can be re-read
+SUMMARY_RULE = (
+    ' Spoken summaries: at the end of each turn, just before your final answer, call speak() with '
+    'wait=false and a summary of that answer. Write it in Simplified Technical English (ASD-STE100): at '
+    'most three short sentences, active voice, one fact per sentence. Say the result first, then what the '
+    'user must do or decide. Write numbers as words. Use the language of the conversation. Speak progress '
+    'notes only when the user asks for them. Subagents do not speak.')
+
 mcp = MCPServer(
     'cosyvoice-tts',
-    version='1.0',
-    instructions=(
-        "Text-to-speech on the user's own computer (local CosyVoice model). speak() says text out "
-        'loud and returns once it has been played; synthesize_to_file() writes a WAV file instead. '
-        'Write spoken text as plain sentences - no markdown, code, URLs or long lists. The first '
-        'call can take a few minutes while the shared model loads; later calls from any agent are quick.'),
+    version='1.1',
+    instructions=INSTRUCTIONS + (SUMMARY_RULE if SUMMARIES == 'on' else ''),
 )
 
 Text = Annotated[str, Field(
@@ -246,6 +268,9 @@ Text = Annotated[str, Field(
     description=(f'What to say, as plain text (at most {MAX_CHARS} characters). Chinese, English, '
                  'Japanese, Korean, German, Spanish, French, Italian or Russian.'))]
 Speed = Annotated[float, Field(ge=0.5, le=2.0, description='Speaking rate; 1.0 is normal.')]
+Wait = Annotated[bool, Field(description=(
+    'true: return when the speech has been played. false: return at once; the speech plays in the '
+    'background, after any earlier speech (use it for summaries, so you can go on working).'))]
 
 
 def clean(text):
@@ -255,46 +280,90 @@ def clean(text):
     return text
 
 
-@mcp.tool(title='Speak aloud', annotations=ToolAnnotations(
-    read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False))
-async def speak(ctx: Context, text: Text, speed: Speed = 1.0) -> str:
-    """Say something out loud on the user's computer; returns when it has been played.
+_order = []  # [anyio.Lock]: this server's speech plays in call order (the lock queues FIFO)
+_background = set()  # running background speech tasks (asyncio keeps only weak references)
+_failures = []  # errors of background speech, reported by the next speak call
 
-    On a fast GPU the audio streams while it is generated, so it starts after about a second;
-    on slower hardware it plays once it is complete. Speech from several agents is queued, so
-    it never overlaps.
-    """
-    text = clean(text)
-    note = await ensure_daemon(ctx)
-    info = await anyio.to_thread.run_sync(tts_client.health)
-    cancelled = threading.Event()
-    request_id = tts_client.new_request_id()
 
-    def open_speech():
-        reader, rate = tts_client.open_speech({'text': text, 'speed': speed, 'request_id': request_id}, info)
-        if cancelled.is_set():  # call cancelled while waiting for the first audio
-            reader.close()
-        return reader, rate
+def speech_order():
+    if not _order:
+        _order.append(anyio.Lock())  # created in the server's event loop, on first use
+    return _order[0]
 
-    t0 = time.monotonic()
-    try:
-        reader, rate = await anyio.to_thread.run_sync(open_speech, abandon_on_cancel=True)
-    except tts_client.DaemonError as e:
-        raise ToolError(str(e)) from None
-    except BaseException:
-        cancelled.set()
-        stop_request(request_id)  # else the daemon would finish the synthesis (on a slow GPU: minutes)
-        raise
-    first_audio = time.monotonic() - t0
-    try:
-        seconds = await play_stream(reader, rate)
-    except BaseException:
-        stop_request(request_id)  # a live stream may still be generating
-        raise
-    finally:
-        reader.close()  # closing a live stream early also makes the daemon stop
+
+async def say(text, speed, ctx=None):
+    """Synthesize text and play it, after this server's earlier speech. Returns the tool's
+    report. A cancelled call stops its synthesis and playback at once."""
+    async with speech_order():
+        note = await ensure_daemon(ctx)
+        info = await anyio.to_thread.run_sync(tts_client.health)
+        cancelled = threading.Event()
+        request_id = tts_client.new_request_id()
+
+        def open_speech():
+            reader, rate = tts_client.open_speech({'text': text, 'speed': speed, 'request_id': request_id}, info)
+            if cancelled.is_set():  # call cancelled while waiting for the first audio
+                reader.close()
+            return reader, rate
+
+        t0 = time.monotonic()
+        try:
+            reader, rate = await anyio.to_thread.run_sync(open_speech, abandon_on_cancel=True)
+        except tts_client.DaemonError as e:
+            raise ToolError(str(e)) from None
+        except BaseException:
+            cancelled.set()
+            stop_request(request_id)  # else the daemon would finish the synthesis (on a slow GPU: minutes)
+            raise
+        first_audio = time.monotonic() - t0
+        try:
+            seconds = await play_stream(reader, rate)
+        except BaseException:
+            stop_request(request_id)  # a live stream may still be generating
+            raise
+        finally:
+            reader.close()  # closing a live stream early also makes the daemon stop
     return ' '.join(filter(None, [f'Spoke {seconds:.1f}s of audio; the first audio was ready after '
                                   f'{first_audio:.1f}s.', note]))
+
+
+async def say_in_background(text, speed):
+    """Background speech: nobody waits for it, so a failure is logged and reported by the next
+    speak call. It ends with this server (shutdown cancels it, which stops the player)."""
+    try:
+        await say(text, speed)
+    except Exception as e:  # noqa: BLE001 - ToolError, or anything unexpected
+        log.warning('background speech failed: %s', e)
+        _failures.append(str(e))
+
+
+@mcp.tool(title='Speak aloud', annotations=ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False))
+async def speak(ctx: Context, text: Text, speed: Speed = 1.0, wait: Wait = True) -> str:
+    """Say something out loud on the user's computer; returns when it has been played, or at
+    once with wait=false.
+
+    On a fast GPU the audio streams while it is generated, so it starts after about a second;
+    on slower hardware it plays once it is complete. Speech is queued, so it never overlaps:
+    this server's in call order, other agents' in turns.
+    """
+    text = clean(text)
+    failed = ' '.join(f'(Earlier background speech failed: {e})' for e in _failures)
+    _failures.clear()
+    try:
+        if wait:
+            report = await say(text, speed, ctx)
+        else:
+            if AUTOSTART == 'off' and not await anyio.to_thread.run_sync(daemon_ready):
+                raise ToolError('The TTS daemon is not running and TTS_MCP_AUTOSTART=off; '
+                                f'start it with: {DAEMON_SH} start')
+            task = asyncio.get_running_loop().create_task(say_in_background(text, speed))
+            _background.add(task)
+            task.add_done_callback(_background.discard)
+            report = 'Speaking in the background.'
+    except ToolError as e:
+        raise ToolError(' '.join(filter(None, [str(e), failed]))) from None
+    return ' '.join(filter(None, [report, failed]))
 
 
 @mcp.tool(title='Synthesize speech to a WAV file', annotations=ToolAnnotations(
