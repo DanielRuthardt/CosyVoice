@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # Build the CosyVoice Python environment on this machine, with the PyTorch build for its NVIDIA
 # GPU (Maxwell to Blackwell) or, without one, the CPU build. Safe to re-run: finished steps are
-# skipped or are no-ops, and a venv built for another GPU is switched to the matching build.
-# Background for every workaround below: LOCAL_SETUP.md, "Rebuilding on another machine".
+# skipped or are no-ops, and a venv built for another GPU or Python version is switched to the
+# matching one. Background for every workaround below: LOCAL_SETUP.md, "Rebuilding on another
+# machine".
 #
 # Usage:  ./local_setup.sh [--dry-run]     --dry-run: only show the GPU and the PyTorch build to install
-# Env:    VENV=.venv  TORCH_VERSION=2.11.0  TORCH_INDEX=<chosen by GPU>  MCP_VERSION=2.3.0  SKIP_SMOKE=1
+# Env:    VENV=.venv  PYTHON=3.12  TORCH_VERSION=2.11.0  TORCH_INDEX=<chosen by GPU>  MCP_VERSION=2.3.0  SKIP_SMOKE=1
 set -euo pipefail
 cd "$(dirname "$0")"
 
 VENV=${VENV:-.venv}
 PY=$VENV/bin/python
+PYTHON=${PYTHON:-3.12}                       # Python 3.10 reached its end of life in October 2026
 TORCH_VERSION=${TORCH_VERSION:-2.11.0}       # verified on an RTX 5060 Laptop (cu128); built as cu126, cu128 and cpu
 PYTORCH_WHL=https://download.pytorch.org/whl
 MODEL_DIR=pretrained_models/Fun-CosyVoice3-0.5B
@@ -69,6 +71,7 @@ TORCH_TAG=${TORCH_INDEX%/}
 TORCH_TAG=${TORCH_TAG##*/}
 [[ $TORCH_TAG =~ ^(cu[0-9]+|cpu|rocm[0-9.]+|xpu)$ ]] && TORCH_PIN=$TORCH_VERSION+$TORCH_TAG || TORCH_PIN=$TORCH_VERSION
 echo "PyTorch: torch==$TORCH_PIN from $TORCH_INDEX ($TORCH_WHY)"
+PYTHON_MINOR=$(cut -d. -f1-2 <<<"$PYTHON")
 [ "${1:-}" != --dry-run ] || exit 0
 
 command -v uv >/dev/null || die "uv not found - run inside the devbox shell (direnv) or install uv"
@@ -85,19 +88,32 @@ with_system_toolchain() {
     fi
 }
 
+# make_venv DIR: a venv with Python $PYTHON there - re-created if it has another version
+make_venv() {
+    local have
+    if [ -x "$1/bin/python" ]; then
+        have=$("$1/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+        [ "$have" != "$PYTHON_MINOR" ] || return 0
+        echo "$1 has Python $have: re-creating it with $PYTHON"
+    fi
+    uv venv --clear --python "$PYTHON" "$1"
+}
+
 step "1/8 Matcha-TTS submodule"
 [ -d third_party/Matcha-TTS/matcha ] || git submodule update --init --recursive
 
-step "2/8 Python 3.10 venv at $VENV (system Python is too new)"
-[ -x "$PY" ] || uv venv --python 3.10 "$VENV"
+step "2/8 Python $PYTHON venv at $VENV (system Python may be too new)"
+make_venv "$VENV"
 
 step "3/8 PyTorch $TORCH_PIN from $TORCH_INDEX (first, so step 4 cannot replace it)"
 uv pip install --python "$PY" "torch==$TORCH_PIN" "torchaudio==$TORCH_PIN" --index-url "$TORCH_INDEX"
 
 step "4/8 Remaining dependencies from requirements.txt"
 # Skipped: deepspeed (training only), tensorrt (deployment only), onnxruntime-gpu (needs system
-# cuDNN 9 - the CPU build is enough) and the torch pins (cu121 builds lack Blackwell kernels).
-grep -viE 'deepspeed|tensorrt|onnxruntime-gpu|^--extra-index|^torch==|^torchaudio==' requirements.txt > "$TMP/reqs.txt"
+# cuDNN 9 - the CPU build is enough), the torch pins (cu121 builds lack Blackwell kernels) and the
+# grpcio pins (only for the gRPC example server in runtime/; 1.57 does not build on Python 3.12 -
+# tensorboard still pulls in a current grpcio).
+grep -viE 'deepspeed|tensorrt|onnxruntime-gpu|^--extra-index|^torch==|^torchaudio==|^grpcio' requirements.txt > "$TMP/reqs.txt"
 # Keep exactly the torch from step 3 (fail loudly instead of silently downgrading it).
 printf 'torch==%s\ntorchaudio==%s\n' "$(pkg_version torch)" "$(pkg_version torchaudio)" > "$TMP/constraints.txt"
 # openai-whisper==20231117 declares triton<3, but the CUDA builds of torch need triton 3.x.
@@ -132,7 +148,7 @@ fi
 
 # Separate venv: the MCP SDK needs newer pydantic/uvicorn than requirements.txt pins for the TTS stack.
 step "7/8 MCP server venv at $MCP_VENV (mcp $MCP_VERSION)"
-[ -x "$MCP_VENV/bin/python" ] || uv venv --python 3.10 "$MCP_VENV"
+make_venv "$MCP_VENV"
 uv pip install --python "$MCP_VENV/bin/python" "mcp==$MCP_VERSION"
 
 step "8/8 Verify"
