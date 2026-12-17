@@ -27,6 +27,7 @@ TESTS = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(TESTS)
 sys.path.insert(0, REPO)
 import tts_client  # noqa: E402
+import tts_speaker  # noqa: E402
 
 SERVER = os.path.join(REPO, 'tts_mcp.py')
 DAEMON_SH = os.path.join(REPO, 'tts_daemon.sh')
@@ -53,11 +54,13 @@ def synthesis_time(audio_seconds):
 
 
 def server(player_log, speedup='4', **env):
-    """stdio parameters for a tts_mcp.py session that plays into the fake player."""
+    """stdio parameters for a tts_mcp.py session that plays into the fake player, in this
+    checkout (the project it announces), by default without announcing speakers."""
     environment = dict(os.environ)
-    environment.update(FAKE_PLAYER_LOG=player_log, FAKE_PLAYER_SPEEDUP=speedup,
-                       TTS_PLAYER=f'{shlex.quote(sys.executable)} {shlex.quote(PLAYER)} {{rate}}', **env)
-    return StdioServerParameters(command=SERVER, env=environment)
+    environment.update(FAKE_PLAYER_LOG=player_log, FAKE_PLAYER_SPEEDUP=speedup, TTS_MCP_ANNOUNCE='off',
+                       TTS_PLAYER=f'{shlex.quote(sys.executable)} {shlex.quote(PLAYER)} {{rate}}')
+    environment.update(env)
+    return StdioServerParameters(command=SERVER, env=environment, cwd=REPO)
 
 
 async def call(client, tool, arguments, **kwargs):
@@ -190,6 +193,67 @@ async def test_background(log):
         error, out = await call(client, 'speak', {'text': EN, 'wait': False})
     check('a failed background speech is reported by the next speak call',
           not error and out.startswith('Speaking in the background. (Earlier background speech failed:'), out)
+
+
+async def test_announcements(log):
+    a, b = 'ses_e2eAnnouncementA', 'ses_e2eAnnouncementB'  # as OpenCode sends them in _meta
+    speakers = tts_speaker.Speakers(os.path.join(REPO, '.daemon'))
+
+    async def say(client, session, text, wait=True):
+        """(error, report, seconds played, announcement) - the report counts every second played"""
+        n = len(events(log))
+        error, out = await call(client, 'speak', {'text': text, 'wait': wait}, meta={'ai.opencode/sessionID': session})
+        spoke = SPOKE.match(out)
+        ends = [e for e in events(log)[n:] if e['event'] == 'end']  # another agent's may end first
+        played = ends[-1]['bytes'] / 2 / 24000 if ends else None
+        began = re.search(r'It began with "([^"]+)"', out)
+        ok = not error and spoke and played is not None and abs(played - float(spoke[1])) < 0.06
+        return ok, out, played or 0, began and began[1]
+
+    try:
+        for key in (a, b):
+            speakers.forget(key)
+        async with Client(server(log, TTS_MCP_ANNOUNCE='change')) as client:
+            first = await say(client, a, EN)
+            name_a = re.fullmatch(r'Hey, (\w+) here, working on Cosy Voice\.', first[3] or '')
+            again = await say(client, a, EN)
+            check('a new speaker is announced first: "Hey, <name> here, working on <project>."',
+                  first[0] and name_a and name_a[1] in tts_speaker.NAMES, first)
+            check('the same speaker right after is not announced, and its speech is shorter by the announcement',
+                  again[0] and again[3] is None and first[2] - again[2] > 1, f'{first} {again}')
+            os.makedirs(speakers.chosen_dir, exist_ok=True)
+            with open(os.path.join(speakers.chosen_dir, a), 'w') as f:
+                f.write('Zoe')  # as /speech name Zoe does in OpenCode
+            chosen = await say(client, a, EN)
+            check('a name the user chose replaces the automatic one, and is announced at once',
+                  chosen[0] and chosen[3] == 'Hey, Zoe here, working on Cosy Voice.' and chosen[2] - again[2] > 1, chosen)
+            other = await say(client, b, DE)
+            name_b = re.fullmatch(r'Hallo, hier ist (\w+), ich arbeite an Cosy Voice\.', other[3] or '')
+            check('another session is announced with another name, in the language of its speech',
+                  other[0] and name_b and name_a and name_b[1] not in (name_a[1], 'Zoe'), other)
+            with speakers._state() as state:
+                state['last']['at'] -= tts_speaker.ANNOUNCE_AFTER + 1
+            later = await say(client, b, DE)
+            check('after ten minutes of silence the same speaker is announced again',
+                  later[0] and later[3] and name_b and name_b[1] in later[3], later)
+
+        # another agent (another server) gets in between: the speech went out without the
+        # announcement, so it is synthesized on its own in the playback turn
+        async with Client(server(log, TTS_MCP_ANNOUNCE='change')) as one, Client(server(log, TTS_MCP_ANNOUNCE='change')) as two:
+            await say(one, a, EN)  # a spoke last
+            n = len(events(log))
+            await call(two, 'speak', {'text': LONG, 'wait': False}, meta={'ai.opencode/sessionID': b})
+            await wait_for(lambda: [e for e in events(log)[n:] if e['event'] == 'start'], synthesis_time(15))
+            late = await say(one, a, EN)  # asked while b plays: not due yet - due once b has finished
+        check('a speaker is announced even when another agent got in after its speech was sent',
+              late[0] and late[3] == 'Hey, Zoe here, working on Cosy Voice.' and late[2] - again[2] > 1, late)
+
+        async with Client(server(log, TTS_MCP_ANNOUNCE='always')) as client:
+            twice = [await say(client, a, EN) for _ in range(2)]
+        check('TTS_MCP_ANNOUNCE=always announces every speech', all(t[0] and t[3] for t in twice), twice)
+    finally:
+        for key in (a, b):
+            speakers.forget(key)
 
 
 async def test_files(log):
@@ -352,6 +416,7 @@ async def main():
         await test_daemon_and_tools(log)
         await test_speak(log)
         await test_background(log)
+        await test_announcements(log)
         await test_files(log)
         await test_turns(log)
         await test_interruptions(log)

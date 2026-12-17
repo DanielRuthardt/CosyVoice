@@ -12,6 +12,13 @@ The server's instructions ask the agent for a spoken summary at the end of each 
 Simplified Technical English (ASD-STE100), with wait=false; TTS_MCP_SUMMARIES=off leaves that
 out, so the agent speaks only when asked to.
 
+When the speaker changes - another agent spoke last, or nobody for 10 minutes - the speech
+starts with an announcement: "Hey, Otto here, working on CosyVoice." (German text: "Hallo, hier
+ist Otto, ich arbeite an CosyVoice."). The nickname belongs to the agent session (OpenCode
+sends its ID with each call), the project is this server's working directory; see
+tts_speaker.py. The announcement and the speech are one utterance - unless another agent
+speaks in between, after the speech went out without it: then it is synthesized on its own.
+
 Every MCP client session starts its own copy of this small stdio server (no torch, starts in
 well under a second); all copies share one keep-warm daemon (tts_daemon.py on
 127.0.0.1:$TTS_PORT). If no daemon is running, the first tool call starts one through
@@ -33,6 +40,7 @@ Environment (set in the MCP client config):
     TTS_MCP_START_TIMEOUT  seconds a tool call waits for a loading daemon (default 300)
     TTS_MCP_MAX_CHARS      longest accepted text (default 2000)
     TTS_MCP_SUMMARIES      on (default): the instructions ask for spoken summaries; off: they don't
+    TTS_MCP_ANNOUNCE       change (default): announce the speaker when it changes; always; off
     TTS_PLAYER             playback command reading raw 16-bit mono PCM from stdin; {rate} is
                            replaced by the sample rate (default: pw-play --raw, else aplay)
     TTS_PORT, TTS_MODEL    as for the daemon (see tts_daemon.py)
@@ -70,6 +78,7 @@ import anyio
 from pydantic import Field
 
 import tts_client  # stdlib only; shared with speak.py
+import tts_speaker  # stdlib only; nicknames and when to announce them
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
@@ -81,15 +90,22 @@ PID_FILE = os.path.join(RUN_DIR, 'tts_daemon.pid')
 LOG_FILE = os.path.join(RUN_DIR, 'tts_daemon.log')
 PLAYBACK_LOCK = os.path.join(RUN_DIR, 'playback.lock')
 OUTPUT_DIR = os.path.join(REPO_DIR, 'output')
+SESSION_META = 'ai.opencode/sessionID'  # OpenCode's session ID in a tool call's _meta
+PAUSE = 0.25  # seconds of silence between an announcement and the speech
 
 AUTOSTART = os.environ.get('TTS_MCP_AUTOSTART', 'lazy')
 START_TIMEOUT = float(os.environ.get('TTS_MCP_START_TIMEOUT', '300'))
 MAX_CHARS = int(os.environ.get('TTS_MCP_MAX_CHARS', '2000'))
 SUMMARIES = os.environ.get('TTS_MCP_SUMMARIES', 'on')
+ANNOUNCE = os.environ.get('TTS_MCP_ANNOUNCE', 'change')
 if AUTOSTART not in ('lazy', 'eager', 'off'):
     sys.exit(f'tts_mcp.py: TTS_MCP_AUTOSTART must be lazy, eager or off, not {AUTOSTART!r}')
 if SUMMARIES not in ('on', 'off'):
     sys.exit(f'tts_mcp.py: TTS_MCP_SUMMARIES must be on or off, not {SUMMARIES!r}')
+if ANNOUNCE not in ('change', 'always', 'off'):
+    sys.exit(f'tts_mcp.py: TTS_MCP_ANNOUNCE must be change, always or off, not {ANNOUNCE!r}')
+SPEAKERS = tts_speaker.Speakers(RUN_DIR)
+PROJECT = tts_speaker.project_name()  # clients start this server in the project's directory
 
 log = logging.getLogger('tts_mcp')
 
@@ -140,6 +156,22 @@ def synthesize(text, speed, request_id):
         raise ToolError(str(e)) from None
     except (http.client.HTTPException, OSError) as e:
         raise ToolError(f'Lost the connection to the TTS daemon during synthesis: {e}') from None
+
+
+def announcement_audio(text):
+    """(raw PCM, sample rate) of an announcement on its own, followed by a short pause. Fresh
+    each time, like all speech: a cached take would repeat a rare bad one forever."""
+    data = synthesize(text, 1.0, tts_client.new_request_id())
+    with wave.open(io.BytesIO(data)) as w:
+        rate = w.getframerate()
+        return w.readframes(w.getnframes()) + bytes(2 * int(rate * PAUSE)), rate
+
+
+def feed(player, pcm):
+    """Write audio into the player's stdin (it may have gone away: then pump ends too)."""
+    with contextlib.suppress(BrokenPipeError, ValueError):
+        player.stdin.write(pcm)
+        player.stdin.flush()
 
 
 def stop_request(request_id):
@@ -212,8 +244,11 @@ async def playback_turn():
         os.close(fd)  # releases the lock
 
 
-async def play_stream(reader, rate):
-    """Play raw PCM from reader as it arrives, in this machine's playback turn; returns seconds played."""
+async def play_stream(reader, rate, key=None, intro=None, name=None):
+    """Play raw PCM from reader as it arrives, in this machine's playback turn. intro: async
+    function, called once the turn has begun; raw PCM it returns (at `rate`) plays first. The
+    turn ends by recording `key` (called `name`) as the last speaker. Returns (seconds played,
+    intro included)."""
     cmd = tts_client.raw_player_command(rate)
     if cmd is None:
         raise ToolError('No audio player found (tried pw-play and aplay); set TTS_PLAYER, '
@@ -221,10 +256,13 @@ async def play_stream(reader, rate):
     # --pdeathsig: the player stops even if this server is killed without a chance to clean up
     run = ([SETPRIV, '--pdeathsig', 'TERM', '--'] if SETPRIV else []) + cmd
     async with playback_turn():
+        lead = await intro() if intro else None
         with tempfile.TemporaryFile() as errors:
             player = subprocess.Popen(run, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                       stderr=errors, env=player_env())
             try:
+                if lead:
+                    await anyio.to_thread.run_sync(feed, player, lead, abandon_on_cancel=True)
                 copied, error = await anyio.to_thread.run_sync(tts_client.pump, reader, player,
                                                                abandon_on_cancel=True)
                 await anyio.to_thread.run_sync(player.wait, abandon_on_cancel=True)
@@ -232,13 +270,17 @@ async def play_stream(reader, rate):
                 player.kill()
                 player.wait()
                 raise
+            finally:
+                if key:  # the listener heard this speaker last, even if only in part
+                    with contextlib.suppress(OSError):
+                        SPEAKERS.spoke(key, name)
             if error is not None:
                 raise ToolError(f'The audio stream from the TTS daemon broke off: {error}')
             if player.returncode != 0:
                 errors.seek(0)
                 raise ToolError(f'Audio playback failed ({shlex.join(cmd)} exited with {player.returncode}): '
                                 + errors.read().decode('utf-8', 'replace').strip()[-500:])
-    return copied / 2 / rate
+    return (copied + len(lead or b'')) / 2 / rate, bool(lead)
 
 
 # ---------- MCP server ----------
@@ -282,7 +324,7 @@ def clean(text):
 
 _order = []  # [anyio.Lock]: this server's speech plays in call order (the lock queues FIFO)
 _background = set()  # running background speech tasks (asyncio keeps only weak references)
-_failures = []  # errors of background speech, reported by the next speak call
+_failures = {}  # speaker key -> errors of its background speech, reported by its next speak call
 
 
 def speech_order():
@@ -291,17 +333,52 @@ def speech_order():
     return _order[0]
 
 
-async def say(text, speed, ctx=None):
-    """Synthesize text and play it, after this server's earlier speech. Returns the tool's
-    report. A cancelled call stops its synthesis and playback at once."""
+class Announcement:
+    """This speech's announcement of its speaker ("Hey, Otto here, working on CosyVoice.")."""
+
+    def __init__(self, key, text):
+        self.key = key
+        self.name = SPEAKERS.name(key)
+        self.text = tts_speaker.announcement(self.name, PROJECT, tts_client.language(text))
+
+    async def due(self):
+        return await anyio.to_thread.run_sync(SPEAKERS.due, self.key, ANNOUNCE, self.name)
+
+    def intro(self, rate):
+        """For play_stream, when the speech went out without the announcement because none was
+        due: another agent may have spoken since, which is certain only in the playback turn.
+        Then the announcement is synthesized on its own (the speech waits for it)."""
+        async def lead():
+            if not await self.due():
+                return None
+            try:
+                pcm, clip_rate = await anyio.to_thread.run_sync(announcement_audio, self.text, abandon_on_cancel=True)
+            except (ToolError, OSError, wave.Error, EOFError) as e:  # speak without it
+                log.warning('could not synthesize the announcement %r: %s', self.text, e)
+                return None
+            return pcm if clip_rate == rate else None
+        return lead
+
+
+async def say(text, speed, key, ctx=None):
+    """Synthesize text and play it, after this server's earlier speech, announcing the speaker
+    `key` first if it differs from the last one. Returns the tool's report. A cancelled call
+    stops its synthesis and playback at once."""
     async with speech_order():
         note = await ensure_daemon(ctx)
         info = await anyio.to_thread.run_sync(tts_client.health)
+        announcement = prepended = None
+        if ANNOUNCE != 'off':
+            announcement = await anyio.to_thread.run_sync(Announcement, key, text)
+            # due now: one utterance, which sounds natural (stays due: this speaker's speech is
+            # serialized here, and only another speaker's turn or time can change the answer)
+            prepended = await announcement.due()
+        spoken = f'{announcement.text} {text}' if prepended else text
         cancelled = threading.Event()
         request_id = tts_client.new_request_id()
 
         def open_speech():
-            reader, rate = tts_client.open_speech({'text': text, 'speed': speed, 'request_id': request_id}, info)
+            reader, rate = tts_client.open_speech({'text': spoken, 'speed': speed, 'request_id': request_id}, info)
             if cancelled.is_set():  # call cancelled while waiting for the first audio
                 reader.close()
             return reader, rate
@@ -317,24 +394,28 @@ async def say(text, speed, ctx=None):
             raise
         first_audio = time.monotonic() - t0
         try:
-            seconds = await play_stream(reader, rate)
+            late = announcement.intro(rate) if announcement and not prepended else None
+            seconds, introduced = await play_stream(reader, rate, key, late, announcement and announcement.name)
+            announced = prepended or introduced
         except BaseException:
             stop_request(request_id)  # a live stream may still be generating
             raise
         finally:
             reader.close()  # closing a live stream early also makes the daemon stop
-    return ' '.join(filter(None, [f'Spoke {seconds:.1f}s of audio; the first audio was ready after '
-                                  f'{first_audio:.1f}s.', note]))
+    return ' '.join(filter(None, [
+        f'Spoke {seconds:.1f}s of audio; the first audio was ready after {first_audio:.1f}s.',
+        f'It began with "{announcement.text}"' if announced else '', note]))
 
 
-async def say_in_background(text, speed):
-    """Background speech: nobody waits for it, so a failure is logged and reported by the next
-    speak call. It ends with this server (shutdown cancels it, which stops the player)."""
+async def say_in_background(text, speed, key):
+    """Background speech: nobody waits for it, so a failure is logged and reported by the
+    speaker's next speak call. It ends with this server (shutdown cancels it, which stops the
+    player)."""
     try:
-        await say(text, speed)
+        await say(text, speed, key)
     except Exception as e:  # noqa: BLE001 - ToolError, or anything unexpected
         log.warning('background speech failed: %s', e)
-        _failures.append(str(e))
+        _failures.setdefault(key, []).append(str(e))
 
 
 @mcp.tool(title='Speak aloud', annotations=ToolAnnotations(
@@ -348,16 +429,16 @@ async def speak(ctx: Context, text: Text, speed: Speed = 1.0, wait: Wait = True)
     this server's in call order, other agents' in turns.
     """
     text = clean(text)
-    failed = ' '.join(f'(Earlier background speech failed: {e})' for e in _failures)
-    _failures.clear()
+    key = tts_speaker.speaker_key((ctx.request_context.meta or {}).get(SESSION_META))
+    failed = ' '.join(f'(Earlier background speech failed: {e})' for e in _failures.pop(key, []))
     try:
         if wait:
-            report = await say(text, speed, ctx)
+            report = await say(text, speed, key, ctx)
         else:
             if AUTOSTART == 'off' and not await anyio.to_thread.run_sync(daemon_ready):
                 raise ToolError('The TTS daemon is not running and TTS_MCP_AUTOSTART=off; '
                                 f'start it with: {DAEMON_SH} start')
-            task = asyncio.get_running_loop().create_task(say_in_background(text, speed))
+            task = asyncio.get_running_loop().create_task(say_in_background(text, speed, key))
             _background.add(task)
             task.add_done_callback(_background.discard)
             report = 'Speaking in the background.'

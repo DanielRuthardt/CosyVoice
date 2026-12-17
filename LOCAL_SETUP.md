@@ -15,7 +15,8 @@ What it adds:
 - `tts_vulkan.py`: the Vulkan backend, for GPUs without CUDA (see
   [Vulkan backend](#vulkan-backend-amd-intel-and-other-gpus-without-cuda))
 - `speak.py`: speech from the command line; `tts_mcp.py`: MCP server, so agents can speak
-  (a spoken summary of each turn, unless turned off); `opencode-plugin/`: `/speech off|on`
+  (a spoken summary of each turn, unless turned off; "Hey, Otto here, working on ..." when
+  the speaker changes, see `tts_speaker.py`); `opencode-plugin/`: `/speech off|on`
   per OpenCode session
 - `voices/`: a British English and an Austrian German voice, chosen by the text's language
 - `tts_text.py`: rewrites the numbers the model misreads, per language
@@ -225,6 +226,28 @@ Progress notes only on request; subagents do not speak. `TTS_MCP_SUMMARIES=off` 
 out, and the agent speaks only when asked to. In OpenCode, `/speech off` turns it off for
 one session (see below).
 
+**Who is speaking.** With several agents at work, speech starts with the speaker's name and
+project whenever the speaker changes: "Hey, Otto here, working on Cosy Voice." (for German
+text: "Hallo, hier ist Otto, ich arbeite an Cosy Voice."). Also after 10 minutes of silence,
+and after a change of name; never before every summary of the same agent. Details
+(`tts_speaker.py`):
+
+- The name belongs to the agent session: OpenCode sends the session ID with each tool call
+  (MCP `_meta`), so the sessions in one directory, which share one MCP server, still get
+  separate names. Clients that send no ID start one server per session; the name then
+  belongs to that server process. Names come from a list of 20 first names spelled alike in
+  English and German (Otto, Ida, Emil, Greta, ...); of three takes per language, Whisper
+  heard each name right in at least five. A name stays with its session; another agent that
+  spoke in the last 12 hours never gets the same one.
+- The project is the Git checkout of the server's working directory, else the directory, as
+  it is spoken: "office-pi" → "office pi", "CosyVoice" → "Cosy Voice"; none in the home
+  directory ("Hey, Otto here.").
+- The announcement and the speech are one utterance. If another agent speaks first, after
+  the speech was already sent, the announcement is synthesized on its own in the playback
+  turn, and the speech starts a moment later.
+- `TTS_MCP_ANNOUNCE=always` announces every speech, `off` never. The shared state is in
+  `.daemon/speakers.json` (names, last speaker) and `.daemon/speaker-names/` (chosen names).
+
 Register it once per client, as a stdio server with the absolute path (run from the repo):
 
 ```sh
@@ -244,6 +267,7 @@ handshake and the stateless 2026-07-28 revision. Settings are environment variab
 | `TTS_MCP_START_TIMEOUT` | `300` | seconds a call waits for the model to load |
 | `TTS_MCP_MAX_CHARS` | `2000` | longest accepted text |
 | `TTS_MCP_SUMMARIES` | `on` | `on`: the instructions ask for spoken summaries (see above); `off`: they don't |
+| `TTS_MCP_ANNOUNCE` | `change` | `change`: announce the speaker when it changes (see above); `always`; `off` |
 | `TTS_PLAYER` | `pw-play`, else `aplay` | playback command reading raw 16-bit mono PCM from stdin, `{rate}` = sample rate (shared with `speak.py`) |
 
 The first call after a reboot waits while the daemon loads the model (10–20 s); the MCP
@@ -477,23 +501,29 @@ Notes:
 ```
 
 - **Unit tests**: the number rules of `tts_text.py` (also that the patched frontend leaves
-  prepared text intact), the daemon's streaming decision, and the Vulkan backend's choice
-  of GPU (Dawn's numbering, integrated GPUs only on request) and model checks.
+  prepared text intact), the daemon's streaming decision, the Vulkan backend's choice
+  of GPU (Dawn's numbering, integrated GPUs only on request) and model checks, and
+  `tts_speaker.py` (spoken project names, nicknames - unique, held, chosen, forgotten - and
+  when to announce).
 - **`e2e_mcp.py`** drives `tts_mcp.py` with the official MCP SDK client against the real
   daemon, with both handshakes. Audio goes to `tests/fake_player.py`, which stays silent
   and logs what it received. Checked: speech in both languages arrives complete; the
   instructions ask for spoken summaries, unless `TTS_MCP_SUMMARIES=off`; background
   speech (`wait=false` returns at once, plays in full and before the next speech, ends
-  with its MCP session, a failure is reported by the next call); WAV
+  with its MCP session, a failure is reported by the next call); speaker announcements
+  (with OpenCode session IDs: a new speaker, not the same one again, a chosen name, another
+  session's name and language, after ten minutes, when another agent got in first, and
+  `TTS_MCP_ANNOUNCE=always`); WAV
   files (format, never overwriting, path checks); argument checks; speed; two agents
   take turns; a cancelled call and a killed server stop their playback at once; a call
   cancelled during synthesis, and a client that goes away (`/tts`, `/tts/stream`), stop
   the daemon's work too. With `--cold`: `lazy`, `eager` and `off` autostart, with
   progress while the model loads — afterwards the daemon runs with default settings.
-  Waits scale with the measured speed (`rtf`), so slow devices pass as well: 39 s on the
-  RTX 5060; with the 23 checks before background speech, 59 s through Vulkan and 5½
-  minutes on this laptop's CPU (RTF 6.5–8.6, so without streaming). Exit status 1 if a
-  check failed.
+  Waits scale with the measured speed (`rtf`), so slow devices pass as well: 68 s on the
+  RTX 5060 (38 checks); with the 23 checks before background speech and announcements,
+  59 s through Vulkan and 5½ minutes on this laptop's CPU (RTF 6.5–8.6, so without
+  streaming). Exit status 1 if a check failed. The announcement checks use their own
+  session IDs and remove them from the shared speaker state afterwards.
 - **`tokens_check.py`**: run `save` before and `compare` after a change to the model code
   (a speed patch, say), on the same machine: the speech tokens of fixed texts and seeds
   must stay identical. They depend on the GPU and the PyTorch build, so a saved file is
