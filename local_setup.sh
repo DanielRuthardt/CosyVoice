@@ -101,12 +101,18 @@ grep -viE 'deepspeed|tensorrt|onnxruntime-gpu|^--extra-index|^torch==|^torchaudi
 # Keep exactly the torch from step 3 (fail loudly instead of silently downgrading it).
 printf 'torch==%s\ntorchaudio==%s\n' "$(pkg_version torch)" "$(pkg_version torchaudio)" > "$TMP/constraints.txt"
 # openai-whisper==20231117 declares triton<3, but the CUDA builds of torch need triton 3.x.
-# CosyVoice only uses whisper's mel features and tokenizer (no triton kernels) -> override.
-# CPU builds come without triton; whisper then installs its own, unused one.
-if TRITON=$(pkg_version triton 2>/dev/null); then
-    printf 'triton==%s\n' "$TRITON" > "$TMP/overrides.txt"
+# CosyVoice only uses whisper's mel features and tokenizer (no triton kernels) -> override: the
+# CUDA builds keep their triton; for the CPU build (no triton) and the ROCm build (triton-rocm,
+# same module name) whisper's is left out - an old triton 2 breaks importing transformers there
+# ("No module named 'triton.backends'").
+TORCH_TRITON=$("$PY" -c "import importlib.metadata as m, re
+names = {re.split(r'[\s;<>=!~(]', r, maxsplit=1)[0].lower(): r.split(';')[0].strip() for r in m.requires('torch') or []}
+print(names.get('triton', ''))")
+if [ -n "$TORCH_TRITON" ]; then
+    printf '%s\n' "$TORCH_TRITON" > "$TMP/overrides.txt"
 else
-    : > "$TMP/overrides.txt"
+    printf "triton; sys_platform == 'never'\n" > "$TMP/overrides.txt"
+    if pkg_version triton >/dev/null 2>&1; then uv pip uninstall --python "$PY" triton; fi
 fi
 # openai-whisper's setup.py imports pkg_resources, which setuptools>=82 no longer ships.
 printf 'setuptools<82\n' > "$TMP/build-constraints.txt"
