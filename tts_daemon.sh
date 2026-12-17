@@ -8,6 +8,7 @@ PIDFILE=.daemon/tts_daemon.pid
 LOGFILE=.daemon/tts_daemon.log
 LOCKFILE=.daemon/start.lock
 PORT="${TTS_PORT:-50777}"
+VENV="${TTS_VENV:-.venv}"  # the venv local_setup.sh built (VENV=... there)
 URL="http://127.0.0.1:$PORT/health"
 
 # is_daemon PID: alive and really tts_daemon.py - after a reboot a stale pid file can name an
@@ -29,7 +30,7 @@ case "$1" in
       # setsid: own session, so the daemon outlives the shell or agent that started it.
       # stdin from /dev/null, and 9>&- so it does not inherit (and keep holding) the start lock.
       PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True TTS_PORT="$PORT" \
-        setsid .venv/bin/python tts_daemon.py </dev/null >>"$LOGFILE" 2>&1 9>&- &
+        setsid "$VENV/bin/python" tts_daemon.py </dev/null >>"$LOGFILE" 2>&1 9>&- &
       pid=$!
       echo "$pid" > "$PIDFILE"
       # hold the lock until the child runs tts_daemon.py, so the next starter recognises it

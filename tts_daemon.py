@@ -43,9 +43,11 @@ import wave
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# re-exec under the project venv if invoked with a different interpreter
-_VENV_PY = os.path.join(REPO_DIR, '.venv', 'bin', 'python')
-if os.path.exists(_VENV_PY) and os.path.realpath(sys.executable) != os.path.realpath(_VENV_PY):
+# run as a script with another interpreter: re-exec under the project venv ($TTS_VENV: a venv that
+# local_setup.sh built elsewhere, with VENV=...; relative to the repo). Not on import (unit tests).
+_VENV = os.path.join(REPO_DIR, os.environ.get('TTS_VENV') or '.venv')
+_VENV_PY = os.path.join(_VENV, 'bin', 'python')
+if __name__ == '__main__' and os.path.exists(_VENV_PY) and os.path.realpath(sys.prefix) != os.path.realpath(_VENV):
     os.execv(_VENV_PY, [_VENV_PY, os.path.abspath(__file__)] + sys.argv[1:])
 
 os.chdir(REPO_DIR)
