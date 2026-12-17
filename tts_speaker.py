@@ -70,11 +70,14 @@ def project_name(directory=None, home=None):
     return ' '.join(re.split(r'[-_.\s]+', words)).strip()
 
 
-def announcement(name, project, lang):
-    """What to say before the speech, in its language ('de' or else English)."""
+def announcement(name, project, lang, again=False):
+    """What to say before the speech, in its language ('de' or else English). again: for a
+    session that is back after a break ("Hey, Otto here again, ...")."""
     if lang == 'de':
-        return f'Hallo, hier ist {name}, ich arbeite an {project}.' if project else f'Hallo, hier ist {name}.'
-    return f'Hey, {name} here, working on {project}.' if project else f'Hey, {name} here.'
+        who = f'Hallo, hier ist wieder {name}' if again else f'Hallo, hier ist {name}'
+        return f'{who}, ich arbeite an {project}.' if project else f'{who}.'
+    who = f'Hey, {name} here again' if again else f'Hey, {name} here'
+    return f'{who}, working on {project}.' if project else f'{who}.'
 
 
 class Speakers:

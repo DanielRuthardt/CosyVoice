@@ -18,6 +18,8 @@ ist Otto, ich arbeite an CosyVoice."). The nickname belongs to the agent session
 sends its ID with each call), the project is this server's working directory; see
 tts_speaker.py. The announcement and the speech are one utterance - unless another agent
 speaks in between, after the speech went out without it: then it is synthesized on its own.
+`tts_mcp.py --introduce SESSION_ID` says the announcement alone, at once: the OpenCode plugin
+runs it when a session starts, and when it is back after a break.
 
 Every MCP client session starts its own copy of this small stdio server (no torch, starts in
 well under a second); all copies share one keep-warm daemon (tts_daemon.py on
@@ -499,7 +501,56 @@ def eager_start():
         log.warning('eager daemon start failed: %s', e)
 
 
+# ---------- introductions (opencode-plugin/) ----------
+
+async def introduce(key, name, text):
+    """Speak a session's introduction now. Its speaker counts as the last one as soon as the
+    playback turn begins, so the agent's next speech does not repeat it. Returns seconds played."""
+    await ensure_daemon()
+    info = await anyio.to_thread.run_sync(tts_client.health)
+    try:
+        reader, rate = await anyio.to_thread.run_sync(
+            tts_client.open_speech, {'text': text, 'request_id': tts_client.new_request_id()}, info)
+    except tts_client.DaemonError as e:
+        raise ToolError(str(e)) from None
+
+    async def claim():  # play_stream's intro hook: nothing to play first, just take the turn
+        await anyio.to_thread.run_sync(SPEAKERS.spoke, key, name)
+
+    try:
+        seconds, _ = await play_stream(reader, rate, key, claim, name)
+    finally:
+        reader.close()
+    return seconds
+
+
+def introduce_command(argv):
+    """tts_mcp.py --introduce SESSION_ID [--again] [--sample TEXT]: say "Hey, Ida here, working on
+    <project>." for that session now (the project: the working directory). opencode-plugin/ runs
+    it at the first prompt of a session, and after a break. Prints the name first, then what it
+    said; a line on stderr records it (the plugin appends stderr to .daemon/introductions.log)."""
+    import argparse
+    parser = argparse.ArgumentParser(prog='tts_mcp.py --introduce', description=introduce_command.__doc__)
+    parser.add_argument('--introduce', metavar='SESSION_ID', required=True)
+    parser.add_argument('--again', action='store_true', help='back after a break: "Hey, Ida here again, ..."')
+    parser.add_argument('--sample', default='', help="some text in the session's language (default: English)")
+    args = parser.parse_args(argv)
+    key = tts_speaker.speaker_key(args.introduce)
+    name = SPEAKERS.name(key)
+    print(name, flush=True)
+    text = tts_speaker.announcement(name, PROJECT, tts_client.language(args.sample), again=args.again)
+    try:
+        seconds = anyio.run(introduce, key, name, text)
+    except ToolError as e:
+        sys.exit(f'{datetime.now():%Y-%m-%d %H:%M:%S} {key}: no introduction: {e}')
+    print(f'said "{text}" ({seconds:.1f}s)', flush=True)
+    print(f'{datetime.now():%Y-%m-%d %H:%M:%S} {key}: "{text}" ({seconds:.1f}s)', file=sys.stderr, flush=True)
+
+
 if __name__ == '__main__':
+    if '--introduce' in sys.argv[1:]:
+        introduce_command(sys.argv[1:])
+        sys.exit(0)
     if AUTOSTART == 'eager':
         threading.Thread(target=eager_start, daemon=True).start()
     mcp.run()  # stdio

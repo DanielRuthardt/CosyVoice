@@ -248,6 +248,11 @@ and after a change of name; never before every summary of the same agent. Detail
   turn, and the speech starts a moment later.
 - `TTS_MCP_ANNOUNCE=always` announces every speech, `off` never. The shared state is in
   `.daemon/speakers.json` (names, last speaker) and `.daemon/speaker-names/` (chosen names).
+- `tts_mcp.py --introduce SESSION_ID [--again] [--sample TEXT]` says the announcement alone,
+  at once, in the working directory's project and the sample's language ("Hey, Otto here
+  again, ..."), and prints the name first. The OpenCode plugin runs it when a session
+  starts or is back after a break (see below); the agent's next speech then goes without
+  the name.
 
 Register it once per client, as a stdio server with the absolute path (run from the repo):
 
@@ -291,8 +296,19 @@ command to turn them off for one session, and to name its speaker:
 A toast confirms each one ("Spoken summaries are now off in this session.", "This session
 now speaks as Ida."). The next speech after a new name announces it. A chosen name is a
 file, `.daemon/speaker-names/<session ID>`, which the MCP server reads (unused for 7 days,
-it is removed). Off is stored with the session, and new sessions start with speech on. It
-means:
+it is removed).
+
+**Introductions.** At your first prompt in a session, and at the first one after a break of
+three hours, the session's speaker introduces itself at once, while the agent starts to
+work: "Hey, Otto here, working on Cosy Voice." or "Hey, Otto here again, ..." (in the
+prompt's language), with the toast "This session speaks as Otto." in that window - so you
+know who is who before the first summary. Sessions from before the plugin count as back
+after a break. Not in subagent sessions, nor where speech is off. The plugin runs
+`tts_mcp.py --introduce` in the background (your prompt does not wait for it) and appends
+each introduction, and any error, to `.daemon/introductions.log`. Plugin options:
+`"introduce": false` turns this off, `"introduceAfter": 8` sets the break in hours.
+
+Off is stored with the session, and new sessions start with speech on. It means:
 
 - a session permission rule denies the `tts_*` tools: OpenCode hides them from the agent and
   drops the MCP server's instructions with the summary rule from its prompt; subagent
@@ -308,7 +324,8 @@ the command stamps the session's metadata and the TUI reacts to that). Global co
 ```jsonc
 {
   "plugins": ["/path/to/CosyVoice/opencode-plugin"],
-  // with another MCP server name: { "package": "/path/to/CosyVoice/opencode-plugin", "options": { "server": "voice" } }
+  // with options: { "package": "/path/to/CosyVoice/opencode-plugin",
+  //                 "options": { "server": "voice", "introduce": true, "introduceAfter": 3 } }
   "agents": {  // subagents never speak, even when their parent session does
     "general": { "permissions": [{ "action": "tts_*", "resource": "*", "effect": "deny" }] },
     "explore": { "permissions": [{ "action": "tts_*", "resource": "*", "effect": "deny" }] }
@@ -324,7 +341,10 @@ refused; in the TUI, all four on/off messages appear; with speech off, the sessi
 context (`/api/experimental/session/<id>/context/raw`) lacks the MCP server's instructions
 and the `tts` tools, and contains the note instead; in a live session, `/speech name Ida`
 made the next speech begin "Hey, Ida here, working on Cosy Voice.", and `name auto` brought
-the automatic name back.
+the automatic name back. Introductions, through the API in scratch sessions whose model
+(LM Studio, not running) fails at once, so that nothing is generated: the first prompt
+brought "Hey, Otto here, working on Cosy Voice." and the toast, a second prompt right after
+nothing; with `"introduceAfter": 0`, it brought "Hey, Ida here again, working on Cosy Voice.".
 
 ### Numbers
 

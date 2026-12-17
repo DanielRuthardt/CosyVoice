@@ -43,6 +43,12 @@ class ProjectTest(unittest.TestCase):
         self.assertEqual(tts_speaker.announcement('Otto', '', 'en'), 'Hey, Otto here.')
         self.assertEqual(tts_speaker.announcement('Ida', 'office pi', 'de'), 'Hallo, hier ist Ida, ich arbeite an office pi.')
         self.assertEqual(tts_speaker.announcement('Ida', '', 'de'), 'Hallo, hier ist Ida.')
+        # a session back after a break
+        self.assertEqual(tts_speaker.announcement('Otto', 'Cosy Voice', 'en', again=True),
+                         'Hey, Otto here again, working on Cosy Voice.')
+        self.assertEqual(tts_speaker.announcement('Otto', '', 'en', again=True), 'Hey, Otto here again.')
+        self.assertEqual(tts_speaker.announcement('Ida', 'office pi', 'de', again=True),
+                         'Hallo, hier ist wieder Ida, ich arbeite an office pi.')
 
     def test_names_and_keys(self):
         for good in ('Ida', 'Anna-Lena', "O'Neil", 'Jean Luc', 'Jürgen', 'Zoë'):

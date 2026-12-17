@@ -256,6 +256,31 @@ async def test_announcements(log):
             speakers.forget(key)
 
 
+async def test_introduction(log):
+    """As opencode-plugin/ does at the first prompt of a session, and after a break."""
+    key = 'ses_e2eIntroduction'
+    speakers = tts_speaker.Speakers(os.path.join(REPO, '.daemon'))
+    speakers.forget(key)
+    try:
+        n = len(events(log))
+        params = server(log)
+        proc = subprocess.run([SERVER, '--introduce', key, '--again', '--sample', DE], env=params.env, cwd=REPO,
+                              capture_output=True, text=True, timeout=synthesis_time(4))
+        lines = proc.stdout.splitlines() + ['', '']
+        name = lines[0]
+        ends = [e for e in events(log)[n:] if e['event'] == 'end']
+        check("tts_mcp.py --introduce prints the session's name, then speaks it, in the sample's language",
+              proc.returncode == 0 and name in tts_speaker.NAMES and len(ends) == 1 and ends[0]['bytes'] / 2 / 24000 > 1
+              and lines[1].startswith(f'said "Hallo, hier ist wieder {name}, ich arbeite an Cosy Voice."'),
+              f'{proc.returncode} {proc.stdout!r} {proc.stderr[-300:]!r} {ends}')
+        async with Client(server(log, TTS_MCP_ANNOUNCE='change')) as client:
+            error, out = await call(client, 'speak', {'text': EN}, meta={'ai.opencode/sessionID': key})
+        check("the session's next speech does not repeat the introduction",
+              not error and SPOKE.match(out) and 'It began with' not in out, out)
+    finally:
+        speakers.forget(key)
+
+
 async def test_files(log):
     async with Client(server(log)) as client:
         error, out = await call(client, 'synthesize_to_file', {'text': EN})
@@ -417,6 +442,7 @@ async def main():
         await test_speak(log)
         await test_background(log)
         await test_announcements(log)
+        await test_introduction(log)
         await test_files(log)
         await test_turns(log)
         await test_interruptions(log)
