@@ -16,7 +16,7 @@ What it adds:
   [Vulkan backend](#vulkan-backend-amd-intel-and-other-gpus-without-cuda))
 - `speak.py`: speech from the command line; `tts_mcp.py`: MCP server, so agents can speak
   (a spoken summary of each turn, unless turned off; "Hey, Otto here, working on ..." when
-  the speaker changes, see `tts_speaker.py`); `opencode-plugin/`: `/speech off|on`
+  the speaker changes, see `tts_speaker.py`); `opencode-plugin/`: `/speech off|on|name`
   per OpenCode session
 - `voices/`: a British English and an Austrian German voice, chosen by the text's language
 - `tts_text.py`: rewrites the numbers the model misreads, per language
@@ -238,7 +238,8 @@ and after a change of name; never before every summary of the same agent. Detail
   belongs to that server process. Names come from a list of 20 first names spelled alike in
   English and German (Otto, Ida, Emil, Greta, ...); of three takes per language, Whisper
   heard each name right in at least five. A name stays with its session; another agent that
-  spoke in the last 12 hours never gets the same one.
+  spoke in the last 12 hours never gets the same one. In OpenCode, `/speech name Ida` sets
+  one (see below).
 - The project is the Git checkout of the server's working directory, else the directory, as
   it is spoken: "office-pi" → "office pi", "CosyVoice" → "Cosy Voice"; none in the home
   directory ("Hey, Otto here.").
@@ -273,19 +274,25 @@ handshake and the stateless 2026-07-28 revision. Settings are environment variab
 The first call after a reboot waits while the daemon loads the model (10–20 s); the MCP
 server reports progress meanwhile.
 
-### Turning speech off per session in OpenCode (`/speech`)
+### Speech per session in OpenCode (`/speech`)
 
 Spoken summaries are on in every session. The OpenCode plugin in `opencode-plugin/` adds a
-command to turn them off for one session:
+command to turn them off for one session, and to name its speaker:
 
 ```text
-/speech off    no speech in this session
-/speech on     speech again
-/speech        toggle (in the TUI: type "/speech " with a space, or press Enter twice)
+/speech off         no speech in this session
+/speech on          speech again
+/speech             toggle (in the TUI: type "/speech " with a space, or press Enter twice)
+/speech name        which name this session speaks as
+/speech name Ida    speak as Ida (letters; spaces, hyphens and apostrophes between them)
+/speech name auto   the automatic name again
 ```
 
-A toast confirms the new state ("Spoken summaries are now off in this session."). Off is
-stored with the session, and new sessions start with speech on. It means:
+A toast confirms each one ("Spoken summaries are now off in this session.", "This session
+now speaks as Ida."). The next speech after a new name announces it. A chosen name is a
+file, `.daemon/speaker-names/<session ID>`, which the MCP server reads (unused for 7 days,
+it is removed). Off is stored with the session, and new sessions start with speech on. It
+means:
 
 - a session permission rule denies the `tts_*` tools: OpenCode hides them from the agent and
   drops the MCP server's instructions with the summary rule from its prompt; subagent
@@ -311,10 +318,13 @@ the command stamps the session's metadata and the TUI reacts to that). Global co
 
 OpenCode loads the plugin on save; `opencode plugin list` shows it as `cosyvoice.speech`.
 Checked on 2026-12-17 with OpenCode 2.5.1: through the API, `/speech off`, `OFF` again,
-toggling and `on` set and clear the rule and the entry, and a wrong argument is refused; in
-the TUI, all four messages appear; with speech off, the session's model context
-(`/api/experimental/session/<id>/context/raw`) lacks the MCP server's instructions and the
-`tts` tools, and contains the note instead.
+toggling and `on` set and clear the rule and the entry, `name`, `name Anna-Lena`, `name
+auto` show, store and remove the name, and wrong arguments (`loud`, `name R2D2`) are
+refused; in the TUI, all four on/off messages appear; with speech off, the session's model
+context (`/api/experimental/session/<id>/context/raw`) lacks the MCP server's instructions
+and the `tts` tools, and contains the note instead; in a live session, `/speech name Ida`
+made the next speech begin "Hey, Ida here, working on Cosy Voice.", and `name auto` brought
+the automatic name back.
 
 ### Numbers
 

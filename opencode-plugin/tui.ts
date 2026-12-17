@@ -1,6 +1,7 @@
 /**
- * TUI part of the speech switch (see index.ts): confirms each /speech in a toast. The server part
- * stamps the session's metadata on every run, so the toast also appears when nothing changed.
+ * TUI part of the speech plugin (see index.ts): shows each /speech result in a toast. The server
+ * part stamps the session's metadata with the message on every run, so the toast also appears
+ * when nothing changed.
  */
 import { Plugin } from "@opencode/plugin/tui"
 
@@ -13,16 +14,12 @@ export default Plugin.define({
     return context.data.on("session.metadata.updated", (event) => {
       const stamp = event.data.metadata[KEY]
       if (!stamp || typeof stamp !== "object" || Array.isArray(stamp)) return
-      const { speech, changed, at } = stamp
+      const { message, at } = stamp
       // metadata updates for other reasons carry an old stamp; skip it, and anything stale
-      if (typeof at !== "number" || shown.get(event.data.sessionID) === at || Date.now() - at > 15_000) return
+      if (typeof message !== "string" || typeof at !== "number") return
+      if (shown.get(event.data.sessionID) === at || Date.now() - at > 15_000) return
       shown.set(event.data.sessionID, at)
-      context.ui.toast.show({
-        title: "Speech",
-        message: `Spoken summaries are ${changed ? "now" : "already"} ${speech === "off" ? "off" : "on"} in this session.`,
-        variant: "info",
-        sessionID: event.data.sessionID,
-      })
+      context.ui.toast.show({ title: "Speech", message, variant: "info", sessionID: event.data.sessionID })
     })
   },
 })
