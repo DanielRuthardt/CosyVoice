@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""tts_vulkan.py - run CosyVoice3's two heavy networks on any Vulkan GPU, no CUDA or ROCm needed.
+"""tts_vulkan.py - run CosyVoice3's heavy networks on any Vulkan GPU, no CUDA or ROCm needed.
 
 ONNX Runtime's WebGPU execution provider drives the GPU through Vulkan (Google's Dawn), so AMD
-(Mesa RADV), Intel and NVIDIA cards all work. On the CPU, these two networks take 94% of the
-time (Core Ultra 7, 2026-12-17: LLM 45%, flow 49%, HiFT vocoder 4%); here they run on the GPU:
+(Mesa RADV), Intel and NVIDIA cards all work. On the CPU, two networks take 94% of the time
+(Core Ultra 7, 2026-12-17: LLM 45%, flow 49%, HiFT vocoder 4%); here they run on the GPU, and
+the vocoder too, which would take a third of the time left:
 - the LLM's Qwen2 decoder stack, with int8 weights, built by onnxruntime-genai's model builder;
   the KV cache stays on the GPU between tokens (4.6 ms per speech token on an RTX 5060 Laptop
   GPU, 98.7% the same top token as PyTorch fp32)
 - the flow-matching DiT estimator in fp16 (sin/cos and the timestep embedding stay fp32); the
   attention mask is an input, so one model serves streaming and non-streaming synthesis
-Everything else - text frontend, sampling, embeddings, the flow's encoder, the HiFT vocoder -
-stays in PyTorch on the CPU. Needs Python >= 3.11 (onnxruntime >= 1.24.4, onnxruntime-ep-webgpu).
+- the HiFT vocoder's convolution stack, in fp32 (fp16 overflows): 10x faster than the CPU
+Everything else - text frontend, sampling, embeddings, the flow's encoder, the vocoder's f0
+predictor and source - stays in PyTorch on the CPU. Needs Python >= 3.11 (onnxruntime >= 1.24.4,
+onnxruntime-ep-webgpu).
 
     ./tts_vulkan.py devices              # the Vulkan devices, and the one the backend would use
     ./tts_vulkan.py export [MODEL_DIR]   # once per model (local_setup.sh does it): ONNX files in MODEL_DIR/vulkan/
@@ -33,13 +36,14 @@ import weakref
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MODEL = os.path.join(REPO_DIR, 'pretrained_models/Fun-CosyVoice3-0.5B')
-EXPORT_VERSION = 1  # bump when the export changes, so old exports count as missing
+EXPORT_VERSION = 2  # bump when the export changes, so old exports count as missing (2: HiFT added)
 # the model builder needs a newer transformers than CosyVoice pins: it runs in its own throwaway env
 BUILDER = ['onnxruntime-genai==0.20.0', 'transformers>=5,<6', 'onnx-ir', 'onnxscript', 'torch==2.11.0+cpu']
 SOURCES = ('llm.pt', 'flow.pt', 'cosyvoice3.yaml')  # an export is stale once one of these changes
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
 
 
 def export_dir(model_dir):
@@ -250,6 +254,35 @@ class VulkanEstimator(torch.nn.Module):
         return torch.from_numpy(self.session.run(None, feeds)[0]).to(x.dtype)
 
 
+class VulkanHiFT:
+    """Replacement for CausalHiFTGenerator.decode: its convolution stack (upsampling, residual
+    blocks, source fusion) runs on the GPU, in fp32 - in fp16 it overflows. conv_pre, the source's
+    STFT and the final ISTFT (n_fft 16) stay in PyTorch: they are cheap, and conv_pre works
+    differently when streaming."""
+
+    def __init__(self, path, adapter, hift):
+        self.session = _session(path, adapter)
+        _holders.add(self)
+        self.hift = hift
+
+    def decode(self, x, s=torch.zeros(1, 1, 0), finalize=True):  # same as CausalHiFTGenerator.decode
+        h = self.hift
+        s_real, s_imag = h._stft(s.squeeze(1))
+        if finalize:
+            x = h.conv_pre(x)
+        else:
+            x = h.conv_pre(x[:, :, :-h.conv_pre_look_right], x[:, :, -h.conv_pre_look_right:])
+            cut = int(np.prod(h.upsample_rates) * h.conv_pre_look_right)
+            s_real, s_imag = s_real[:, :, :-cut], s_imag[:, :, :-cut]
+        feeds = {'x': x, 's_stft': torch.cat([s_real, s_imag], dim=1)}
+        y = torch.from_numpy(self.session.run(None, {k: v.detach().float().numpy() for k, v in feeds.items()})[0])
+        bins = h.istft_params['n_fft'] // 2 + 1
+        speech = h._istft(torch.exp(y[:, :bins, :]), torch.sin(y[:, bins:, :]))
+        if not finalize:
+            speech = speech[:, :-int(np.prod(h.upsample_rates) * h.istft_params['hop_len'])]
+        return torch.clamp(speech, -h.audio_limit, h.audio_limit)
+
+
 def _attention_mask(x, mask, streaming, static_chunk_size):
     """The mask DiT.forward builds ([b, 1, t, t] bool), for x as the estimator gets it ([b, c, t])."""
     from cosyvoice.utils.mask import add_optional_chunk_mask
@@ -305,6 +338,8 @@ def enable(model, model_dir=DEFAULT_MODEL):
     encoder.model.model.layers = torch.nn.ModuleList()  # the decoder stack now runs on the GPU
     decoder = model.model.flow.decoder
     decoder.estimator = VulkanEstimator(os.path.join(out, 'flow_estimator.onnx'), adapter, decoder.estimator)
+    hift = model.model.hift
+    hift.decode = VulkanHiFT(os.path.join(out, 'hift.onnx'), adapter, hift).decode
     return f'{adapter[1]} (Vulkan adapter {adapter[0]})'
 
 
@@ -329,6 +364,35 @@ class _DiTWithMask(torch.nn.Module):
         if d.long_skip_connection is not None:
             x = d.long_skip_connection(torch.cat((x, residual), dim=-1))
         return d.proj_out(d.norm_out(x, t)).transpose(1, 2)
+
+
+class _HiFTBody(torch.nn.Module):
+    """CausalHiFTGenerator.decode from conv_pre's output to conv_post's (same math)."""
+
+    def __init__(self, hift):
+        super().__init__()
+        self.hift = hift
+
+    def forward(self, x, s_stft):
+        h = self.hift
+        for i in range(h.num_upsamples):
+            x = h.ups[i](F.leaky_relu(x, h.lrelu_slope))
+            if i == h.num_upsamples - 1:
+                x = h.reflection_pad(x)
+            x = x + h.source_resblocks[i](h.source_downs[i](s_stft))
+            x = sum(h.resblocks[i * h.num_kernels + j](x) for j in range(h.num_kernels)) / h.num_kernels
+        return h.conv_post(F.leaky_relu(x))
+
+
+def _export_hift(model, out):
+    hift = model.model.hift.float().eval()
+    frames, g = 100, torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        x = hift.conv_pre(torch.randn(1, 80, frames, generator=g))
+        s_stft = torch.randn(1, hift.istft_params['n_fft'] + 2, frames * int(np.prod(hift.upsample_rates)) + 1, generator=g)
+        torch.onnx.export(_HiFTBody(hift), (x, s_stft), os.path.join(out, 'hift.onnx'), dynamo=False, opset_version=18,
+                          do_constant_folding=True, input_names=['x', 's_stft'], output_names=['y'],
+                          dynamic_axes={'x': {2: 'frames'}, 's_stft': {2: 'samples'}, 'y': {2: 'samples'}})
 
 
 def _estimator_inputs(dit, seq_len, streaming=False, seed=0):
@@ -377,7 +441,7 @@ def _export_llm(model, model_dir, out, work):
 
 
 def export(model_dir=DEFAULT_MODEL):
-    """Write MODEL_DIR/vulkan/: flow_estimator.onnx, llm/model.onnx(+.data), export.json."""
+    """Write MODEL_DIR/vulkan/: flow_estimator.onnx, hift.onnx, llm/model.onnx(+.data), export.json."""
     t0 = time.time()
     model = _auto_model(model_dir, fp16=False)
     out = export_dir(model_dir)
@@ -386,6 +450,8 @@ def export(model_dir=DEFAULT_MODEL):
     with tempfile.TemporaryDirectory(dir=model_dir, prefix='.vulkan-export-') as work:  # GBs: not in a RAM-backed /tmp
         print('exporting the flow estimator (fp16)...', flush=True)
         _export_flow(model, out, work)
+        print('exporting the HiFT vocoder (fp32)...', flush=True)
+        _export_hift(model, out)
         print('building the LLM decoder (int8, onnxruntime-genai model builder)...', flush=True)
         _export_llm(model, model_dir, out, work)
     with open(os.path.join(out, 'export.json'), 'w') as f:
@@ -395,8 +461,10 @@ def export(model_dir=DEFAULT_MODEL):
 
 # ---------- check ----------
 
-# limits for `check`, well above the rounding of fp16 and int8 (RTX 5060 Laptop: 0.006, 98.7%)
+# limits for `check`, well above the rounding of fp16, fp32 and int8 (RTX 5060 Laptop: 0.006,
+# 0.00002, 98.7%)
 MAX_FLOW_DIFFERENCE = 0.03
+MAX_HIFT_DIFFERENCE = 0.01
 MIN_SAME_TOKEN = 0.9
 
 def check(model_dir=DEFAULT_MODEL):
@@ -425,6 +493,25 @@ def check(model_dir=DEFAULT_MODEL):
         print(f'{name}: {ms:.0f} ms per call, relative difference to PyTorch {rel:.4f}')
         if not rel < MAX_FLOW_DIFFERENCE:
             failed.append(f'{name} differs from PyTorch by {rel:.4f} (fp16 rounding alone: about 0.006)')
+    # HiFT: the whole vocoder with the GPU's decode against PyTorch's, on the same mel and source noise
+    hift = model.model.hift.float().eval()
+    vocoder = VulkanHiFT(os.path.join(export_dir(model_dir), 'hift.onnx'), adapter, hift)
+    mel = torch.randn(1, 80, 500, generator=torch.Generator().manual_seed(3)) * 2 - 5  # 10 s of audio
+    for finalize in (True, False):
+        runs = {}
+        for name in ('torch', 'gpu', 'gpu'):  # the GPU's first run compiles shaders
+            if name == 'gpu':
+                hift.decode = vocoder.decode
+            torch.manual_seed(5)
+            t0 = time.time()
+            runs[name] = hift.inference(speech_feat=mel, finalize=finalize)[0], time.time() - t0
+            hift.__dict__.pop('decode', None)  # back to PyTorch's
+        (ref, cpu_s), (got, gpu_s) = runs['torch'], runs['gpu']
+        rel = ((got - ref).norm() / ref.norm()).item()
+        name = f'HiFT vocoder ({"whole utterance" if finalize else "streaming"}, 10 s of audio)'
+        print(f'{name}: {1000 * gpu_s:.0f} ms (on the CPU alone: {1000 * cpu_s:.0f} ms), relative difference {rel:.5f}')
+        if not rel < MAX_HIFT_DIFFERENCE:
+            failed.append(f'{name} differs from PyTorch by {rel:.5f} (fp32 rounding alone: about 0.00002)')
     # LLM: record a real generation with PyTorch, then give the GPU the same inputs - random vectors
     # would exaggerate the int8/fp16 difference (they look nothing like the model's embeddings)
     import tts_client

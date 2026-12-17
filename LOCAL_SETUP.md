@@ -95,7 +95,7 @@ Besides `/tts` (a complete WAV), `/tts/stream` sends raw 16-bit PCM while it is 
 ~0.6 s instead of after the whole text. That needs a device that generates faster than it
 plays. The warm-up synthesis measures this (`rtf` in the log and in `/health`: synthesis
 seconds per audio second), and the daemon offers streaming only up to 0.8. Measured: RTX
-5060 0.24 with CUDA, 0.87–1.27 through Vulkan, this laptop's CPU 6.2; the P600 needed ~7.6
+5060 0.24 with CUDA, 0.57–0.79 through Vulkan, this laptop's CPU 6.2; the P600 needed ~7.6
 on a first run with the original code. Slower devices get the complete WAV: speech starts
 later, but without gaps. `TTS_STREAM=on|off ./tts_daemon.sh restart` overrides the
 measurement on a GPU; a CPU never streams.
@@ -145,20 +145,21 @@ its startup — to run it on a specific GPU: `CUDA_VISIBLE_DEVICES=1 ./tts_daemo
 ### Vulkan backend (AMD, Intel and other GPUs without CUDA)
 
 Without CUDA, `tts_vulkan.py` runs the two networks that take 94% of the CPU's time (the
-LLM's Qwen2 decoder stack 45%, the flow-matching estimator 49%) on any GPU with a Vulkan
-driver: ONNX Runtime's WebGPU plugin (`onnxruntime-ep-webgpu`) drives it through Dawn,
-Google's WebGPU implementation, on Vulkan — Mesa's RADV for AMD cards. The LLM runs with
-int8 weights (built by onnxruntime-genai's model builder) and keeps its KV cache on the GPU;
-the estimator runs in fp16. Everything else stays in PyTorch on the CPU: the text
-frontend, sampling, embeddings, the flow's encoder and the HiFT vocoder. Chosen over ROCm,
-whose support list (ROCm 7.2) leaves out the Radeon RX 6000 cards: PyTorch's ROCm build
-has kernels for the RX 6800 (gfx1030), but the RX 6600 XT (gfx1032) runs only with
-`HSA_OVERRIDE_GFX_VERSION=10.3.0`, with crashes reported, and the wheel is 6 GB. A ROCm
-build still works where ROCm does (`TORCH_INDEX=https://download.pytorch.org/whl/rocm7.2`),
-as the `cuda` backend.
+LLM's Qwen2 decoder stack 45%, the flow-matching estimator 49%), and the convolution stack of
+the HiFT vocoder, on any GPU with a Vulkan driver: ONNX Runtime's WebGPU plugin
+(`onnxruntime-ep-webgpu`) drives it through Dawn, Google's WebGPU implementation, on Vulkan —
+Mesa's RADV for AMD cards. The LLM runs with int8 weights (built by onnxruntime-genai's model
+builder) and keeps its KV cache on the GPU; the estimator runs in fp16, the vocoder in fp32
+(in fp16 it overflows). Everything else stays in PyTorch on the CPU: the text frontend,
+sampling, embeddings, the flow's encoder, the vocoder's f0 predictor and source signal.
+Chosen over ROCm, whose support list (ROCm 7.2) leaves out the Radeon RX 6000 cards:
+PyTorch's ROCm build has kernels for the RX 6800 (gfx1030), but the RX 6600 XT (gfx1032)
+runs only with `HSA_OVERRIDE_GFX_VERSION=10.3.0`, with crashes reported, and the wheel is
+6 GB. A ROCm build still works where ROCm does
+(`TORCH_INDEX=https://download.pytorch.org/whl/rocm7.2`), as the `cuda` backend.
 
 `./local_setup.sh` sets it up on machines without an NVIDIA GPU: PyTorch's CPU build, and,
-if Vulkan finds a discrete GPU, the ONNX export (about 40 s, 1 GB in
+if Vulkan finds a discrete GPU, the ONNX export (about 40 s, 1.1 GB in
 `pretrained_models/Fun-CosyVoice3-0.5B/vulkan/`, made again when the model's files change)
 and a check of the GPU's results. It needs the Vulkan loader and a driver (Debian/Ubuntu:
 `sudo apt install libvulkan1 mesa-vulkan-drivers`). By hand:
@@ -180,14 +181,17 @@ Measured on the RTX 5060 Laptop GPU through Vulkan (2026-12-17; no AMD card was 
 | | Vulkan | CUDA (fp16) | CPU (Core Ultra 7 255HX) |
 |---|---|---|---|
 | LLM, per speech token | 5.9 ms (4.9 ms on the GPU) | 6.8 ms | 131 ms |
-| synthesis RTF, warm daemon, 4–17 s of speech | 0.49–0.66 | 0.22–0.25 | 6.2–12.6 |
-| streaming | off (warm-up RTF 0.87–1.27) | on | off |
+| synthesis RTF, warm daemon, 4–17 s of speech | 0.38–0.47 | 0.22–0.25 | 6.2–12.6 |
+| streaming: first audio after | ~1.5 s (warm-up RTF 0.57–0.79) | ~0.6 s | off: the whole text |
 
-Of 9.8 s of speech (RTF 0.59), the LLM took 1.4 s, the flow 2.1 s (1.9 s of it the
-estimator on the GPU) and the HiFT vocoder 1.6–1.8 s on the CPU. Against PyTorch fp32, the
-estimator differs by 0.0055 (relative) and the int8 LLM picks the same top speech token in
-99% of the steps of a real generation — the rest is rounding, but enough that a given seed
-gives different speech than with CUDA. The MCP end-to-end suite passes on it (23/23, with
+Of 9.8 s of speech (RTF 0.43), the LLM took 1.4 s, the flow 2.0 s (1.9 s of it the
+estimator on the GPU) and the HiFT vocoder 0.25 s (1.6–1.8 s on the CPU). Streamed, a long
+sentence can outrun the GPU: 16.8 s of speech stalled for 0.2 s in total; shorter texts did
+not stall. This GPU is near the streaming threshold of 0.8, so a daemon start may also
+measure more and not stream. Against PyTorch, the estimator differs by 0.0055 (relative),
+the vocoder by 0.00004, and the int8 LLM picks the same top speech token in 99% of the
+steps of a real generation — the rest is rounding, but enough that a given seed gives
+different speech than with CUDA. The MCP end-to-end suite passes on it (23/23, with
 `--cold` 27/27). For tests on an NVIDIA machine: a CPU-build venv
 (`VENV=.venv-vulkan TORCH_INDEX=https://download.pytorch.org/whl/cpu ./local_setup.sh`),
 then `TTS_VENV=.venv-vulkan ./tts_daemon.sh restart`.

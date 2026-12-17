@@ -155,8 +155,9 @@ if [ ! -f "$MODEL_DIR/llm.pt" ]; then
 snapshot_download('FunAudioLLM/Fun-CosyVoice3-0.5B-2512', local_dir='$MODEL_DIR')"
 fi
 
-# Without CUDA, the LLM's decoder stack and the flow estimator - 94% of the work - run on a Vulkan
-# GPU via ONNX Runtime, from ONNX files made here once (about a minute, 1 GB in $MODEL_DIR/vulkan).
+# Without CUDA, the LLM's decoder stack, the flow estimator and the vocoder's convolutions - nearly
+# all of the work - run on a Vulkan GPU via ONNX Runtime, from ONNX files made here once (about a
+# minute, 1.1 GB in $MODEL_DIR/vulkan).
 step "7/9 Vulkan backend for GPUs without CUDA (tts_vulkan.py)"
 VULKAN=0
 if "$PY" -c 'import sys, torch; sys.exit(not torch.cuda.is_available())'; then
