@@ -19,16 +19,16 @@ class StreamingTest(unittest.TestCase):
         self.assertIsNone(tts_daemon.stream_rtf([], [], 24000))
 
     def test_decision(self):
-        cases = {  # (mode, rtf, cuda): stream?
+        cases = {  # (mode, rtf, on a GPU - CUDA or Vulkan): stream?
             ('auto', 0.24, True): True, ('auto', 0.8, True): True, ('auto', 0.81, True): False,
             ('auto', 6.2, True): False, ('auto', None, True): False, ('auto', 0.24, False): False,
             ('on', 6.2, True): True, ('on', None, True): True, ('on', 0.24, False): False,
             ('off', 0.24, True): False,
         }
-        for (mode, rtf, cuda), want in cases.items():
-            with self.subTest(mode=mode, rtf=rtf, cuda=cuda):
+        for (mode, rtf, gpu), want in cases.items():
+            with self.subTest(mode=mode, rtf=rtf, gpu=gpu):
                 tts_daemon.STREAM_MODE = mode
-                self.assertEqual(tts_daemon.streaming_on(rtf, cuda), want)
+                self.assertEqual(tts_daemon.streaming_on(rtf, gpu), want)
 
 
 if __name__ == '__main__':

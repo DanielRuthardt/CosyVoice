@@ -465,7 +465,8 @@ def check(model_dir=DEFAULT_MODEL):
         failed.append(f'the LLM picks the same top speech token as PyTorch in only {np.mean(same):.1%} of the steps '
                       f'(int8 rounding alone: about 98%)')
     if failed:
-        sys.exit('Vulkan backend check FAILED - this GPU or driver computes wrong results:\n  ' + '\n  '.join(failed))
+        sys.exit('Vulkan backend check FAILED - this GPU or driver computes wrong results:\n  ' + '\n  '.join(failed)
+                 + '\nUntil that is solved, run on the CPU: TTS_BACKEND=cpu ./tts_daemon.sh restart, ./speak.py --device cpu')
     print('Vulkan backend check passed')
 
 

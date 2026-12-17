@@ -27,10 +27,11 @@ Options:
     --out DIR           directory for saved WAVs (one-shot local runs; default: output/)
     --no-play           skip playback (local one-shot still saves a WAV)
     --model DIR         model directory (default: pretrained_models/Fun-CosyVoice3-0.5B)
-    --device {auto,cpu,cuda}
-                        auto: use daemon if running, else GPU when available (default)
-                        cpu/cuda: always load the model locally on that device
-                        (bypasses the daemon, whose device is fixed at its startup)
+    --device {auto,cpu,cuda,vulkan}
+                        auto: use daemon if running, else the best local backend (default:
+                        CUDA, else Vulkan, else CPU - see tts_vulkan.py)
+                        cpu/cuda/vulkan: always load the model locally with that backend
+                        (bypasses the daemon, whose backend is fixed at its startup)
     --gpu N             local CUDA device index for local loading (default: first GPU)
     --no-daemon         never use the daemon, always load the model locally
 
@@ -147,16 +148,13 @@ def daemon_speak(info, text, args):
 # ---------- local (in-process) path ----------
 
 def load_model(args):
-    import torch
-    use_cuda = torch.cuda.is_available()
-    if not use_cuda and args.device == 'auto':
-        print('WARNING: CUDA not available, falling back to CPU (very slow).', file=sys.stderr)
-    print(f'Loading {args.model} on {"GPU" if use_cuda else "CPU"} '
-          f'(10 s to a minute, depending on the GPU)...', flush=True)
+    import tts_vulkan  # backends: CUDA, Vulkan, CPU
+    print(f'Loading {args.model} (backend: {args.device}; 10 s to a minute, depending on the GPU)...', flush=True)
     t0 = time.time()
-    from cosyvoice.cli.cosyvoice import AutoModel
-    model = AutoModel(model_dir=args.model, fp16=torch.cuda.is_available())
-    print(f'Model ready in {time.time() - t0:.0f}s.', flush=True)
+    model, backend, device = tts_vulkan.load_model(args.model, args.device)
+    if backend == 'cpu' and args.device == 'auto':
+        print('WARNING: no GPU backend available, running on the CPU (slow).', file=sys.stderr)
+    print(f'Model ready in {time.time() - t0:.0f}s ({backend} on {device}).', flush=True)
     return model
 
 
@@ -207,8 +205,8 @@ def main():
                         help='skip playback; daemon/interactive runs refuse this '
                              '(nothing would be kept), one-shot local still saves a WAV')
     parser.add_argument('--model', default=DEFAULT_MODEL)
-    parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto',
-                        help='auto: daemon if running else GPU-when-available; cpu/cuda force local loading')
+    parser.add_argument('--device', choices=['auto', 'cpu', 'cuda', 'vulkan'], default='auto',
+                        help='auto: daemon if running else the best local backend; cpu/cuda/vulkan force local loading')
     parser.add_argument('--gpu', type=int, default=None, help='local CUDA device index for local loading')
     parser.add_argument('--no-daemon', action='store_true', help='ignore the TTS daemon, load model locally')
     args = parser.parse_args()
@@ -233,7 +231,7 @@ def main():
     interactive = not args.text and not stdin_mode
 
     # device selection must happen before torch gets imported anywhere
-    if args.device == 'cpu':
+    if args.device in ('cpu', 'vulkan'):  # PyTorch stays on the CPU; Vulkan needs no CUDA
         os.environ['CUDA_VISIBLE_DEVICES'] = ''
     elif args.gpu is not None:
         os.environ['CUDA_VISIBLE_DEVICES'] = str(args.gpu)
@@ -257,7 +255,10 @@ def main():
         elif not args.no_daemon:
             print('TTS daemon not running - loading model locally '
                   '(tip: ./tts_daemon.sh start for instant synthesis).', flush=True)
-        model = load_model(args)
+        try:
+            model = load_model(args)
+        except (RuntimeError, FileNotFoundError) as e:  # backend unavailable, no model
+            sys.exit(f'speak.py: {e}')
 
     # one-shot mode: explicit text, or "-" to read stdin
     if args.text or stdin_mode:

@@ -7,6 +7,10 @@ $TTS_MODEL (default pretrained_models/Fun-CosyVoice3-0.5B). Requests without a
 voice get one by language: German text $TTS_VOICE_DE (default austrian_male),
 anything else $TTS_VOICE (default british_male) - names in voices/.
 
+$TTS_BACKEND picks where the model runs: cuda (NVIDIA; also PyTorch's ROCm builds), vulkan (any
+GPU via ONNX Runtime, see tts_vulkan.py), cpu, or auto (default: CUDA if PyTorch sees a GPU, else
+Vulkan if its export is ready, else the CPU).
+
 Streaming needs a GPU that generates audio faster than it plays: the warm-up synthesis
 measures that, and only then does /health offer streaming (clients use /tts otherwise).
 $TTS_STREAM=on|off overrides the measurement on a GPU (default auto); a CPU never streams.
@@ -53,6 +57,12 @@ if __name__ == '__main__' and os.path.exists(_VENV_PY) and os.path.realpath(sys.
 os.chdir(REPO_DIR)
 sys.path.insert(0, REPO_DIR)
 
+BACKEND = os.environ.get('TTS_BACKEND', 'auto')  # auto | cuda | vulkan | cpu, see tts_vulkan.load_model
+if BACKEND not in ('auto', 'cuda', 'vulkan', 'cpu'):
+    sys.exit(f'tts_daemon: TTS_BACKEND must be auto, cuda, vulkan or cpu, not {BACKEND!r}')
+if BACKEND in ('vulkan', 'cpu'):
+    os.environ['CUDA_VISIBLE_DEVICES'] = ''  # keep PyTorch (and so CosyVoice) on the CPU
+
 import anyio
 import soundfile as sf
 import torch
@@ -62,6 +72,7 @@ from pydantic import BaseModel
 
 import tts_client  # stdlib only; knows the voices/ directory
 import tts_text  # stdlib only; numbers per language
+import tts_vulkan  # backends: CUDA, Vulkan (any GPU, via ONNX Runtime), CPU
 
 HOST = '127.0.0.1'
 PORT = int(os.environ.get('TTS_PORT', '50777'))
@@ -78,7 +89,8 @@ MAX_STREAM_RTF = 0.8  # synthesis seconds per audio second; above it, playback w
 WARMUP_TEXT = 'This sentence warms up the model before the first request.'
 
 app = FastAPI(title='CosyVoice TTS daemon')
-state = {'model': None, 'lock': threading.Lock(), 'load_seconds': None, 'rtf': None, 'streaming': False}
+state = {'model': None, 'lock': threading.Lock(), 'load_seconds': None, 'rtf': None, 'streaming': False,
+         'backend': None, 'device': None}
 voices = collections.OrderedDict()  # (path, mtime, size, transcript) -> zero-shot speaker id
 voice_ids = itertools.count()
 running = {}  # request_id -> stop event, for requests in progress (event loop thread only)
@@ -124,9 +136,9 @@ def stream_rtf(times, samples, rate):
     return (times[-1] - times[0]) / (sum(samples[1:]) / rate)
 
 
-def streaming_on(rtf, cuda):
-    """Offer /tts/stream? Only on a GPU, and in auto mode only if it generates fast enough."""
-    if not cuda or STREAM_MODE == 'off':
+def streaming_on(rtf, gpu):
+    """Offer /tts/stream? Only on a GPU (CUDA or Vulkan), and in auto mode only if it generates fast enough."""
+    if not gpu or STREAM_MODE == 'off':
         return False
     return STREAM_MODE == 'on' or (rtf is not None and rtf <= MAX_STREAM_RTF)
 
@@ -134,10 +146,9 @@ def streaming_on(rtf, cuda):
 @app.on_event('startup')
 def load_model():
     t0 = time.time()
-    from cosyvoice.cli.cosyvoice import AutoModel
-    fp16 = torch.cuda.is_available()
-    print(f'Loading {MODEL_DIR} (fp16={fp16})...', flush=True)
-    model = AutoModel(model_dir=MODEL_DIR, fp16=fp16)
+    print(f'Loading {MODEL_DIR} (TTS_BACKEND={BACKEND})...', flush=True)
+    model, state['backend'], state['device'] = tts_vulkan.load_model(MODEL_DIR, BACKEND)
+    print(f'Backend: {state["backend"]} on {state["device"]}', flush=True)
     # prepare the routed voices up front, so the first request in each language does not pay for it
     spk_id = voice_for(model, *tts_client.voice(VOICES['default']))
     if VOICES['de']:
@@ -150,7 +161,7 @@ def load_model():
         times.append(time.time())
         samples.append(chunk['tts_speech'].shape[1])
     state['rtf'] = stream_rtf(times, samples, model.sample_rate)
-    state['streaming'] = streaming_on(state['rtf'], torch.cuda.is_available())
+    state['streaming'] = streaming_on(state['rtf'], state['backend'] in ('cuda', 'vulkan'))
     speed = f'RTF {state["rtf"]:.2f} after the first chunk' if state['rtf'] is not None else 'speed unknown'
     print(f'Warm-up synthesis took {time.time() - tw:.1f}s ({len(times)} chunks, {speed}): streaming '
           f'{"on" if state["streaming"] else "off"} (TTS_STREAM={STREAM_MODE}).', flush=True)
@@ -164,7 +175,9 @@ def load_model():
 def health():
     model = state['model']
     return {'status': 'ok' if model is not None else 'loading',
-            'cuda': torch.cuda.is_available(),
+            'backend': state['backend'],  # cuda, vulkan or cpu
+            'device': state['device'],
+            'cuda': state['backend'] == 'cuda',
             'streaming': state['streaming'],
             'rtf': round(state['rtf'], 2) if state['rtf'] is not None else None,
             'busy': state['lock'].locked(),  # synthesizing right now
