@@ -199,6 +199,18 @@ different speech than with CUDA. The MCP end-to-end suite passes on it (23/23, w
 (`VENV=.venv-vulkan TORCH_INDEX=https://download.pytorch.org/whl/cpu ./local_setup.sh`),
 then `TTS_VENV=.venv-vulkan ./tts_daemon.sh restart`.
 
+**A rare crash at exit.** In the tests of 2026-12-17, a script that loads the model with the
+Vulkan backend, synthesizes and exits ended once with glibc's "double free or corruption",
+after all of its work: in 1 of its 9 runs, and in none of the other test programs, nor when
+the 7 Vulkan daemons of the tests stopped. The cause was not found; most likely Python's
+final cleanup released ONNX Runtime's GPU sessions in a bad order. Since then,
+`tts_vulkan.py` closes them itself at exit, before that cleanup, and 12 of 12 runs of the
+script ended cleanly; as the crash was rare, that is no proof. It can only hit a process as
+it ends: the daemon at a stop or restart (the message would end `.daemon/tts_daemon.log`),
+`speak.py --device vulkan`, `./tts_vulkan.py check` or `export`, and the smoke test of
+`./local_setup.sh`, which would then stop after "smoke test OK" - run it again. Speech itself
+is not affected.
+
 ### MCP server for agents (`tts_mcp.py`)
 
 Gives MCP clients (OpenCode, Claude Code, ...) text-to-speech through the daemon: tool
