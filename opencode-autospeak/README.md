@@ -42,6 +42,14 @@ durable copy across reboots. Debug lines for these events appear in
 and a short per-load instance tag, since OpenCode can load this plugin several times inside one
 process.
 
+Because text events reach every instance but only one may speak (otherwise independent pumps
+race and sentences come out of order), exactly one instance holds a single-speaker lease in
+`/tmp/opencode/autospeak-leader`, refreshed every 2 s with a 5 s TTL; the others stay passive
+standbys. If the leader dies or wedges, a standby takes over within a few seconds - sentences
+streamed during that handover window are lost, which is rare and far better than scrambled
+audio. `/speak` confirmations issued by a follower instance are dropped into
+`/tmp/opencode/autospeak-inbox` for the leader to pick up on its next heartbeat.
+
 ## Configuration: `~/.config/opencode/autospeak.json`
 
 OpenCode's config schema cannot pass options to a local-directory plugin, so all tuning
@@ -145,19 +153,22 @@ All of it is configurable via the `filters` block and `rules` array above.
   over-long sentences (~480 chars), paragraph-boundary and end-of-message flushes.
 - `index.ts` - OpenCode wiring: subscribes to text delta/ended and execution-completion events, keeps one state
   machine per message part, gates on the per-session `/speak` toggle and mode override, and
-  runs a playback queue per instance. Each sentence is claimed exactly once across duplicate
-  plugin instances via atomic marker files in `/tmp/opencode/autospeak-claims`, then
-  synthesized (`/tts`) or streamed (`/tts/stream`) and played. Because hot reloads can leave
-  several instances alive at once - each with its own queue - a single cross-instance lock
-  file (`/tmp/opencode/autospeak-playback.lock`) is held from claim through synthesis +
-  playback end, so two instances can never play different sentences over each other; dead or
-  stuck lock owners are stolen automatically. The daemon is started automatically via
+  runs a playback queue. Only the instance holding the single-speaker lease
+  (`/tmp/opencode/autospeak-leader`, heartbeat + TTL election) processes text events at all, so
+  exactly one FIFO queue exists per turn and sentences are spoken in original order; followers
+  stay passive standbys (see above). As a second line of defence against stale instances, each
+  sentence is still claimed exactly once via atomic marker files in `/tmp/opencode/autospeak-claims`,
+  then synthesized (`/tts`) or streamed (`/tts/stream`) and played. A single cross-instance lock
+  file (`/tmp/opencode/autospeak-playback.lock`) is held from claim through synthesis + playback
+  end, so two instances can never play different sentences over each other; dead or stuck lock
+  owners are stolen automatically. The daemon is started automatically via
   `tts_daemon.sh` if it is not running - expect a wait of up to about a minute for the first
   sentence after a cold boot.
 
 Debug trace: `/tmp/opencode/autospeak-debug.log` (best effort; delete it any time). It logs
-config loading, enqueue/pump/synth/stream/play events with timings, claim skips, playback-lock
-acquires and steals, and all command activity - the first place to look when speech misbehaves.
+config loading, leader acquire/demote events, enqueue/pump/synth/stream/play events with timings,
+claim skips, inbox pickups, playback-lock acquires and steals, and all command activity - the
+first place to look when speech misbehaves.
 
 ## Known limitations
 
@@ -167,6 +178,8 @@ acquires and steals, and all command activity - the first place to look when spe
   end-of-message flush still speaks everything.
 - Custom rules are evaluated per completed line (and against partial lines while streaming);
   a rule matching only mid-line text may fire late or not at all, depending on timing.
+- If the leader instance dies or wedges mid-reply, sentences streamed during the few seconds
+  it takes a standby to take over are lost; the next reply speaks normally.
 - If the `tts` MCP server is used directly at the same time, its playback is not serialized
   against this plugin's queue (rare in practice).
 - Title-generation and compaction model calls are indistinguishable from normal text deltas;

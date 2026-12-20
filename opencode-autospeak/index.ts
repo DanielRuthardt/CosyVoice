@@ -28,12 +28,15 @@
  * See config.ts for the full schema.
  *
  * Duplicate-instance guard: OpenCode can load this plugin several times per file save,
- * leaving stale instances alive that would speak every sentence again. Each sentence is
- * therefore claimed exactly once via an atomic marker file in /tmp/opencode/autospeak-claims
- * (keyed by message part + text hash); any instance whose claim fails skips it silently.
- * On top of that, a single playback lock (/tmp/opencode/autospeak-playback.lock) is held from
- * claim through synthesis + playback end, so two instances can never play different sentences
- * over each other; dead or stuck lock owners are stolen automatically.
+ * leaving stale instances alive that would speak every sentence again - and, worse, their
+ * independent pumps used to race on the playback lock and play sentences out of order.
+ * Therefore only ONE instance (the lease holder in /tmp/opencode/autospeak-leader) processes
+ * text events at all; followers stay passive so a single FIFO queue exists per turn and text
+ * order is guaranteed. The claim marker files (/tmp/opencode/autospeak-claims, keyed by message
+ * part + text hash) remain as a second line of defence against stale instances, and the
+ * playback lock (/tmp/opencode/autospeak-playback.lock) serializes audio across everything;
+ * dead or stuck owners are stolen automatically. /speak confirmations from a follower instance
+ * are dropped into /tmp/opencode/autospeak-inbox for the leader to pick up within one heartbeat.
  * Debug trace: /tmp/opencode/autospeak-debug.log (best effort; delete it any time).
  */
 import { spawn } from "node:child_process"
@@ -164,6 +167,98 @@ function releasePlaybackLock(): void {
 }
 
 /**
+ * Single-speaker lease. OpenCode loads this plugin several times per process and every instance
+ * receives every text event; independent pumps used to race on the playback lock and play
+ * sentences in claim order instead of text order (verified: later sentences jumped ahead of
+ * earlier ones). Only the instance holding this lease processes text events, so exactly one
+ * FIFO queue exists per turn and sentence order is guaranteed. The lease is refreshed every
+ * LEADER_HEARTBEAT_MS; a dead or wedged leader is replaced within LEADER_TTL_MS + one heartbeat
+ * (sentences streamed in that window are lost - rare, and far better than scrambled audio).
+ */
+const LEADER_FILE = join(tmpdir(), "opencode", "autospeak-leader")
+const LEADER_TTL_MS = 5_000
+const LEADER_HEARTBEAT_MS = 2_000
+
+function readLeader(): { inst: string; ts: number } | null {
+  try {
+    const lines = readFileSync(LEADER_FILE, "utf8").split("\n")
+    return { inst: lines[0] ?? "", ts: parseInt(lines[1], 10) || 0 }
+  } catch { return null } // absent or unreadable: treat as no lease
+}
+
+/** Try to become leader. Atomic O_EXCL create; a stale lease (dead writer or past TTL) is
+ *  unlinked and retried once. After creating, the file is re-read so that if another instance
+ *  overwrote it in the meantime we stand down - at most one instance can believe it leads. */
+function tryAcquireLeadership(): boolean {
+  const now = Date.now()
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      mkdirSync(dirname(LEADER_FILE), { recursive: true })
+      writeFileSync(LEADER_FILE, `${INST}\n${now}\n`, { flag: "wx" }) // atomic create; EEXIST = someone else holds it
+      const cur = readLeader()
+      if (cur && cur.inst === INST) return true // we own the lease and nobody overwrote us yet
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code
+      if (code !== "EEXIST") break // unexpected error: give up this round, retry on next heartbeat
+      const cur = readLeader()
+      if (!cur || !cur.inst || now - cur.ts >= LEADER_TTL_MS) { try { unlinkSync(LEADER_FILE) } catch { /* raced */ }; continue } // stale or empty: steal and retry
+    }
+  }
+  return false
+}
+
+/** Refresh our lease (only meaningful while we believe we lead). Never throws. */
+function refreshLeadership(): void {
+  try { writeFileSync(LEADER_FILE, `${INST}\n${Date.now()}\n`) } catch { /* ignore */ }
+}
+
+/** Drop the lease if we still own it; used on dispose and when our event stream ends, so a
+ *  standby can take over immediately instead of waiting out the TTL. Never throws. */
+function relinquishLeadership(): void {
+  try {
+    const cur = readLeader()
+    if (cur && cur.inst === INST) unlinkSync(LEADER_FILE) // token check: never delete another instance's lease
+  } catch { /* already gone */ }
+}
+
+/**
+ * Announcement inbox. A /speak command reaches only ONE plugin instance, which may be a
+ * follower that never pumps its own queue; its confirmation ("Speech is on.", mode changes)
+ * would otherwise be lost. Followers therefore drop announcements here as tiny JSON files and
+ * the leader picks them up on each heartbeat tick. Entries older than INBOX_TTL_MS are ignored
+ * (and cleaned), so a stale file cannot resurrect an announcement after a restart.
+ */
+const INBOX_DIR = join(tmpdir(), "opencode", "autospeak-inbox")
+const INBOX_TTL_MS = 60_000
+
+/** Drop one announcement into the inbox; returns false only on filesystem trouble. */
+function postAnnouncement(key: string, text: string): boolean {
+  try {
+    mkdirSync(INBOX_DIR, { recursive: true })
+    writeFileSync(join(INBOX_DIR, `${key.replace(/\|/g, "_")}.inbox`), JSON.stringify({ text, at: Date.now() }))
+    return true
+  } catch (e) { dbg(`inbox: post failed for ${key}: ${String(e)}`); return false }
+}
+
+/** Leader side: pick up every fresh inbox announcement into our queue; delete what we took. */
+function drainInbox(enqueueFn: (texts: string[], partKey: string) => void): void {
+  let names: string[] = []
+  try { names = readdirSync(INBOX_DIR) } catch { return } // directory does not exist yet
+  for (const name of names) {
+    if (!name.endsWith(".inbox")) continue
+    const file = join(INBOX_DIR, name)
+    let entry: { text?: unknown; at?: unknown } | undefined
+    try { entry = JSON.parse(readFileSync(file, "utf8")) as { text?: unknown; at?: unknown } } catch { try { unlinkSync(file) } catch {} ; continue } // corrupt: drop it
+    const at = typeof entry?.at === "number" ? entry.at : 0
+    if (typeof entry?.text !== "string" || !entry.text.trim()) { try { unlinkSync(file) } catch {} ; continue }
+    if (Date.now() - at > INBOX_TTL_MS) { try { unlinkSync(file) } catch {} ; continue } // stale: never speak it
+    try { unlinkSync(file) } catch { /* raced with another drain */ }
+    dbg(`inbox: picked up announcement "${entry.text.slice(0, 40)}"`)
+    enqueueFn([entry.text], name.slice(0, -".inbox".length)) // partKey = the claim key stored in the file name
+  }
+}
+
+/**
  * Live cross-instance state. OpenCode delivers a /speak command to ONE plugin instance but
  * text events to ALL of them, so per-instance in-memory maps diverge the moment a toggle or
  * mode change lands: other instances keep discarding deltas or speaking with stale settings
@@ -288,6 +383,32 @@ export default Plugin.define({
     }
 
     scanStateFiles()
+
+    // ---------- single-speaker leadership ----------
+
+    /** True while we hold the lease; only the leader processes text events and pumps audio. */
+    let isLeader = false
+
+    /** One heartbeat tick: keep our lease alive, or take over / stand down if it changed hands.
+     *  Also drains the announcement inbox when leading (see postAnnouncement). */
+    function maintainLeadership(): void {
+      const now = Date.now()
+      const cur = readLeader()
+      if (cur && cur.inst === INST && now - cur.ts < LEADER_TTL_MS) { refreshLeadership(); drainInbox(enqueue); return } // we lead and the lease is alive: keep it, pick up announcements
+      const wasLeader = isLeader
+      isLeader = tryAcquireLeadership()
+      if (isLeader !== wasLeader) dbg(isLeader ? "leader: acquired lease" : "leader: demoted to follower")
+    }
+
+    maintainLeadership() // decide our role immediately; the interval below keeps it current
+    const leaderTimer = setInterval(maintainLeadership, LEADER_HEARTBEAT_MS)
+
+    /** Announce a command confirmation: through our own queue when leading, via the inbox for
+     *  the leader otherwise (a /speak command reaches only one instance, which may be a follower). */
+    function announce(texts: string[], partKey: string): void {
+      if (isLeader) enqueue(texts, partKey)
+      else postAnnouncement(partKey, texts.join(" "))
+    }
 
     /** Watchers to close when this instance shuts down (config file + live-state directory). */
     const closeWatchers: Array<() => void> = []
@@ -763,6 +884,7 @@ export default Plugin.define({
     }
 
     async function handleDelta(sessionID: string, messageID: string, ordinal: number, delta: string): Promise<void> {
+      if (!isLeader) return // followers stay passive: one FIFO queue exists per turn, in text order
       if (!enabled.get(sessionID)) return // off: zero overhead, nothing is accumulated
       if (await isChildSession(sessionID)) {
         enabled.delete(sessionID)
@@ -782,6 +904,7 @@ export default Plugin.define({
     }
 
     async function handleEnded(sessionID: string, messageID: string, ordinal: number): Promise<void> {
+      if (!isLeader) return // followers never accumulated this part's state; nothing to flush
       const key = `${sessionID}|${messageID}|${ordinal}`
       const st = states.get(key)
       if (!st) return
@@ -794,6 +917,7 @@ export default Plugin.define({
     }
 
     async function handleIdle(sessionID: string): Promise<void> {
+      if (!isLeader) return // followers hold no state or buffers for this session; the leader flushes
       for (const [key, st] of [...states]) {
         if (!key.startsWith(`${sessionID}|`)) continue
         states.delete(key)
@@ -852,6 +976,7 @@ export default Plugin.define({
       } catch (e) {
         console.error(`cosyvoice.autospeak: event stream ended: ${e instanceof Error ? e.message : String(e)}`)
         dbg(`event stream ended: ${e instanceof Error ? e.message : String(e)}`)
+        relinquishLeadership() // we can no longer process events; let a standby take over at once
       }
     })()
 
@@ -877,7 +1002,7 @@ export default Plugin.define({
             if (arg === "mode") {
               const cur = effectiveMode(sessionID)
               dbg(`command: mode query -> ${cur} (config default ${live.summarize.mode}, override ${modeOverrides.get(sessionID) ?? "none"})`)
-              if (enabled.get(sessionID)) enqueue([`Current speech mode is ${cur}.`], `${sessionID}|cmd|mode-${cur}-${bucket}`)
+              if (enabled.get(sessionID)) announce([`Current speech mode is ${cur}.`], `${sessionID}|cmd|mode-${cur}-${bucket}`)
               return
             }
             const next: SummarizeMode = arg === "summarize" ? "summarize" : "verbatim"
@@ -887,7 +1012,7 @@ export default Plugin.define({
             void ctx.storage.set(`${MODE_PREFIX}${sessionID}`, { mode: next, at }).catch(() => {})
             publishState("mode", sessionID, { mode: next, at }) // tell every other instance right away
             dbg(`command: session=${sessionID} speech mode -> ${next}`)
-            enqueue([`Speech mode is now ${next}.`], `${sessionID}|cmd|mode-${next}-${bucket}`)
+            announce([`Speech mode is now ${next}.`], `${sessionID}|cmd|mode-${next}-${bucket}`)
             return
           }
 
@@ -901,7 +1026,7 @@ export default Plugin.define({
           void ctx.storage.set(`${STORE_PREFIX}${sessionID}`, { on: next, at }).catch(() => {})
           publishState("enabled", sessionID, { on: next, at }) // tell every other instance right away
           dbg(`command: session=${sessionID} wasOn=${wasOn} -> next=${next}`)
-          if (next) enqueue(["Speech is on."], `${sessionID}|cmd|0-${bucket}`)
+          if (next) announce(["Speech is on."], `${sessionID}|cmd|0-${bucket}`)
         },
       })
     })
@@ -910,6 +1035,8 @@ export default Plugin.define({
       for (const close of closeWatchers) {
         try { close() } catch { /* already closed */ }
       }
+      clearInterval(leaderTimer) // stop heartbeat; the lease dies with us and a standby takes over
+      relinquishLeadership()     // hand leadership over immediately instead of waiting out the TTL
       controller.abort()
     }
   },
