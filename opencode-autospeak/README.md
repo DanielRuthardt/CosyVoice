@@ -13,7 +13,7 @@ Register it in `~/.config/opencode/opencode.json`:
 
 ```jsonc
 {
-  "plugins": ["/home/daniel/Projects/CosyVoice/opencode-autospeak"]
+  "plugins": ["~/Projects/CosyVoice/opencode-autospeak"]
 }
 ```
 

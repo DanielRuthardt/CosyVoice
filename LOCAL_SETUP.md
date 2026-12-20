@@ -597,11 +597,10 @@ Notes:
 
 ## Git
 
-Local patches to upstream code are committed on `main`: `3a1c898` (fp16 weight storage,
-ONNX Runtime provider checks, webui `--fp16`), `b59c86f` and `f9f3ba0` (audio I/O via
-soundfile for torchaudio >= 2.9), `2232513`, `1b3fdb4` and `92e1b9e` (faster LLM decoding,
-streaming fixes, wetext opt-in), `be009ee` (digits left to the LLM, no sentence split inside
+Local patches to upstream code are committed on `main`: `19cb32d` (fp16 weight storage,
+ONNX Runtime provider checks, webui `--fp16`), `5f44680` and `e328d0d` (audio I/O via
+soundfile for torchaudio >= 2.9), `078f16a`, `a818945` and `9c4719b` (faster LLM decoding,
+streaming fixes, wetext opt-in), `b44b6c7` (digits left to the LLM, no sentence split inside
 numbers). `git log --oneline origin/main..main` lists every local
-commit, including helper scripts and docs. Repo-local git identity is
-set to a placeholder (`Daniel <daniel@localhost>`) — change with:
-`git config user.name/user.email`.
+commit, including helper scripts and docs. Commits carry your global git identity; set it
+with `git config --global user.name/user.email`.
