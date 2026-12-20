@@ -290,7 +290,9 @@ function streamTail(st: MsgState): string[] {
   for (;;) {
     const b = findBoundary(st.cur, st.emittedUpTo)
     if (!b) break
-    const prefix = st.cur.slice(0, b.end)
+    // Only the not-yet-spoken part: slicing from 0 re-emitted every earlier sentence of the
+    // line glued onto this one (buffer buildup), because emittedUpTo marks consumed chars.
+    const prefix = st.cur.slice(st.emittedUpTo, b.end)
     if (insideUnclosedInline(prefix)) break // inside `...` or [ ... - wait for it to close
     const sentence = filterInline(prefix, f).trim()
     if (sentence) out.push(...splitLong(sentence))

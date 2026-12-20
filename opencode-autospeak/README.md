@@ -37,7 +37,10 @@ published as a tiny JSON file in `/tmp/opencode/autospeak-state` that the other
 instances watch and apply within milliseconds. Changes are merged by timestamp, so
 out-of-order updates can never resurrect stale settings; plugin storage remains the
 durable copy across reboots. Debug lines for these events appear in
-`/tmp/opencode/autospeak-debug.log` (`state:` / `idle event` / `summarize:`).
+`/tmp/opencode/autospeak-debug.log` (`state:` / turn-end events such as
+`session.execution.succeeded for ses_...` / `summarize:`). Every line carries the process id
+and a short per-load instance tag, since OpenCode can load this plugin several times inside one
+process.
 
 ## Configuration: `~/.config/opencode/autospeak.json`
 
@@ -103,12 +106,17 @@ affects how the (short) summary is delivered.
 
 ### Summarize mode
 
-Prose is buffered per assistant turn instead of spoken as it streams; at `session.idle`
-the plugin calls `{baseUrl}/chat/completions` with your prompt template and speaks the
-summary through the normal pipeline (filters, sentence splitting and the duplicate-instance
-claim guard all apply). The summary arrives only at turn end - right for "tell me what
-happened", wrong for live narration. If no model is configured or the call fails, behavior
-follows `onFailure` (`speak-raw` speaks the original text; `silent` drops the audio).
+Prose is buffered per assistant turn instead of spoken as it streams; at turn end the plugin
+calls `{baseUrl}/chat/completions` with your prompt template and speaks the summary through
+the normal pipeline (filters, sentence splitting and the duplicate-instance claim guard all
+apply). The summary arrives only at turn end - right for "tell me what happened", wrong for
+live narration. If no model is configured or the call fails, behavior follows `onFailure`
+(`speak-raw` speaks the original text; `silent` drops the audio).
+
+Turn end is detected via `session.execution.succeeded` / `.failed` / `.interrupted`. Note that
+OpenCode v2 declares a `session.idle` event but never emits it (upstream issue #55358), so the
+plugin also subscribes to it defensively - harmless if upstream ever starts emitting it again,
+since the flush is idempotent per turn.
 
 Reasoning models (Qwen3-style thinking models on LM Studio) spend their token budget on
 internal reasoning before emitting content, which can leave the summary empty. Set
@@ -135,7 +143,7 @@ All of it is configurable via the `filters` block and `rules` array above.
   stripping with deferral around unclosed code spans and links, sentence boundaries after
   `. ! ?` plus whitespace (with decimal and abbreviation guards), clause-level splitting of
   over-long sentences (~480 chars), paragraph-boundary and end-of-message flushes.
-- `index.ts` - OpenCode wiring: subscribes to text delta/ended/idle events, keeps one state
+- `index.ts` - OpenCode wiring: subscribes to text delta/ended and execution-completion events, keeps one state
   machine per message part, gates on the per-session `/speak` toggle and mode override, and
   runs a playback queue per instance. Each sentence is claimed exactly once across duplicate
   plugin instances via atomic marker files in `/tmp/opencode/autospeak-claims`, then

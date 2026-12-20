@@ -53,6 +53,10 @@ const QUEUE_LIMIT = 500
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
+/** Short random tag for this plugin load. OpenCode can load the plugin several times inside ONE
+ *  process, so pid alone cannot tell instances apart in the debug trace or in the playback lock. */
+const INST = Math.random().toString(36).slice(2, 6)
+
 /** Append one timestamped line to the debug trace; never throws, even if the disk is full. */
 let DEBUG_FILE = ""
 function dbg(msg: string): void {
@@ -62,7 +66,7 @@ function dbg(msg: string): void {
       mkdirSync(dir, { recursive: true })
       DEBUG_FILE = join(dir, "autospeak-debug.log")
     }
-    appendFileSync(DEBUG_FILE, `${new Date().toISOString()} pid=${process.pid} ${msg}\n`)
+    appendFileSync(DEBUG_FILE, `${new Date().toISOString()} pid=${process.pid} inst=${INST} ${msg}\n`)
   } catch { /* debug logging is optional */ }
 }
 
@@ -126,7 +130,9 @@ async function acquirePlaybackLock(): Promise<boolean> {
   while (Date.now() < deadline) {
     try {
       mkdirSync(dirname(LOCK_FILE), { recursive: true })
-      writeFileSync(LOCK_FILE, `${process.pid}\n${Date.now()}`, { flag: "wx" }) // atomic create; EEXIST = someone is speaking
+      // Line 2 is this load's INST tag: several plugin instances share one pid, so the token - not
+      // just the pid - decides who may release the lock (a same-pid sibling must never unlink it).
+      writeFileSync(LOCK_FILE, `${process.pid}\n${Date.now()}\n${INST}`, { flag: "wx" }) // atomic create; EEXIST = someone is speaking
       return true
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e // unexpected fs error: let the pump log it
@@ -151,8 +157,9 @@ async function acquirePlaybackLock(): Promise<boolean> {
 /** Release the lock only if we still own it (never unlink a lock another instance has taken). */
 function releasePlaybackLock(): void {
   try {
-    const ownerPid = parseInt(readFileSync(LOCK_FILE, "utf8").split("\n")[0], 10) || -1
-    if (ownerPid === process.pid) unlinkSync(LOCK_FILE)
+    const lines = readFileSync(LOCK_FILE, "utf8").split("\n")
+    const ownerPid = parseInt(lines[0], 10) || -1
+    if (ownerPid === process.pid && lines[2] === INST) unlinkSync(LOCK_FILE) // token check: same-pid siblings must not steal each other's release
   } catch { /* lock already gone */ }
 }
 
@@ -820,7 +827,11 @@ export default Plugin.define({
     const controller = new AbortController()
     void (async () => {
       try {
-        for await (const event of ctx.event.subscribe({ types: ["session.text.delta", "session.text.ended", "session.idle"], signal: controller.signal })) {
+        // Turn-end triggers: OpenCode v2 declares session.idle but never emits it (#55358); completion
+        // actually arrives as session.execution.{succeeded,failed,interrupted}. Subscribe to both — if
+        // upstream ever starts emitting idle again, the double flush is harmless (handleIdle deletes its
+        // buffer synchronously and the claim guard dedupes across duplicate instances).
+        for await (const event of ctx.event.subscribe({ types: ["session.text.delta", "session.text.ended", "session.idle", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"], signal: controller.signal })) {
           try {
             if (event.type === "session.text.delta") {
               const d = event.data as { sessionID?: string; assistantMessageID?: string; ordinal?: number; delta?: string } | undefined
@@ -828,9 +839,9 @@ export default Plugin.define({
             } else if (event.type === "session.text.ended") {
               const d = event.data as { sessionID?: string; assistantMessageID?: string; ordinal?: number } | undefined
               if (d?.sessionID && d.assistantMessageID) await handleEnded(d.sessionID, d.assistantMessageID, d.ordinal ?? 0)
-            } else if (event.type === "session.idle") {
+            } else if (event.type === "session.idle" || event.type === "session.execution.succeeded" || event.type === "session.execution.failed" || event.type === "session.execution.interrupted") {
               const d = event.data as { sessionID?: string } | undefined
-              dbg(`idle event${d?.sessionID ? ` for ${d.sessionID.slice(0, 16)}` : " received WITHOUT sessionID in data"}`)
+              dbg(`${event.type}${d?.sessionID ? ` for ${d.sessionID.slice(0, 16)}` : " received WITHOUT sessionID in data"}`)
               if (d?.sessionID) await handleIdle(d.sessionID)
             }
           } catch (e) {
