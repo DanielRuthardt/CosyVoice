@@ -13,9 +13,10 @@ generated, so playback starts after about a second.
 Otherwise the model is loaded locally in this process (slower first call,
 works standalone).
 
-WAV files are only written by one-shot runs that synthesize locally: the
-interactive REPL and daemon synthesis play audio without saving it (a local
-REPL uses a temporary file for playback and removes it afterwards).
+WAV files are only written by one-shot runs that synthesize locally, unless
+--no-save says otherwise: the interactive REPL and daemon synthesis play audio
+without saving it (a temporary file for playback is removed afterwards - the
+same thing --no-save does in one-shot local runs).
 Playback: pw-play, else aplay, fed raw PCM; $TTS_PLAYER overrides it (see tts_client.py).
 
 Options:
@@ -25,7 +26,9 @@ Options:
     --prompt-text TXT   transcript of that audio, with CosyVoice3's prefix (needed with --prompt)
     --speed FLOAT       speaking speed, default 1.0
     --out DIR           directory for saved WAVs (one-shot local runs; default: output/)
-    --no-play           skip playback (local one-shot still saves a WAV)
+    --no-save           don't save the WAV; play from a temporary file and remove it
+                        (one-shot local runs only - daemon/interactive never save anyway)
+    --no-play           skip playback (local one-shot still saves a WAV, unless --no-save)
     --model DIR         model directory (default: pretrained_models/Fun-CosyVoice3-0.5B)
     --device {auto,cpu,cuda,vulkan}
                         auto: use daemon if running, else the best local backend (default:
@@ -107,7 +110,7 @@ def out_path(args):
 
 
 def temp_wav_path():
-    """Temporary WAV for playback only - interactive/daemon runs are not saved."""
+    """Temporary WAV for playback only - interactive/daemon/--no-save runs are not saved."""
     fd, path = tempfile.mkstemp(suffix='.wav', prefix='speak_')
     os.close(fd)
     return path
@@ -201,9 +204,12 @@ def main():
     parser.add_argument('--speed', type=float, default=1.0)
     parser.add_argument('--out', default='output',
                         help='directory for saved WAVs (one-shot local runs only)')
+    parser.add_argument('--no-save', action='store_true',
+                        help='do not save the WAV; play from a temporary file and remove it '
+                             '(one-shot local runs only - daemon/interactive runs never save anyway)')
     parser.add_argument('--no-play', action='store_true',
-                        help='skip playback; daemon/interactive runs refuse this '
-                             '(nothing would be kept), one-shot local still saves a WAV')
+                        help='skip playback; refused when nothing would be kept anyway '
+                             '(daemon/interactive runs, or --no-save)')
     parser.add_argument('--model', default=DEFAULT_MODEL)
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda', 'vulkan'], default='auto',
                         help='auto: daemon if running else the best local backend; cpu/cuda/vulkan force local loading')
@@ -241,10 +247,10 @@ def main():
         info = daemon_info()
 
     # audio that would be neither played nor saved is pure waste - refuse early
-    if args.no_play and (info or interactive):
-        sys.exit('--no-play discards all audio in this mode (daemon and interactive '
-                 'runs do not save WAVs); remove --no-play, or use a one-shot local '
-                 'run with --no-daemon to get a saved file.')
+    if args.no_play and (info or interactive or args.no_save):
+        sys.exit('--no-play discards all audio in this mode: daemon/interactive runs never '
+                 'save WAVs, and --no-save skips saving in one-shot local runs; remove '
+                 '--no-play or --no-save.')
 
     model = None
     if info:
@@ -266,7 +272,7 @@ def main():
         if not text:
             sys.exit('no input text')
         try:
-            speak_once(text, args, info, model, save=info is None)
+            speak_once(text, args, info, model, save=info is None and not args.no_save)
         except tts_client.DaemonError as e:
             sys.exit(f'ERROR: {e}')
         return
